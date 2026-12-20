@@ -7,15 +7,32 @@ from importlib.metadata import version
 from pathlib import Path
 import tempfile
 
-import forgemcp
 from mcp import Client
 from mcp.client import advertise
+from mcp.extensions.skills.client import SkillsClientExtension
 from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID
 
+import forgemcp
 from forgemcp.server import create_server
 
 
+async def verify_skills(client: Client, directory: Path) -> int:
+    """Verify skill discovery and every bundled file using the installed package."""
+    catalog = client.extension(SkillsClientExtension)
+    skills = (await catalog.list_skills()).skills
+    expected = {path.parent.name for path in directory.glob("*/SKILL.md")}
+    if not expected or {skill.name for skill in skills} != expected:
+        raise RuntimeError("The Skills catalog does not match the installed skill directories.")
+    for skill in skills:
+        for path in ("SKILL.md", "agents/openai.yaml"):
+            resource = await catalog.read_file(skill, path)
+            if resource.content != (directory / skill.name / path).read_bytes():
+                raise RuntimeError(f"Unexpected installed skill content: {resource.uri}.")
+    return len(skills)
+
+
 async def main() -> None:
+    """Exercise the installed server without importing the source checkout."""
     root = Path(__file__).resolve().parents[1]
     package_path = Path(forgemcp.__file__).resolve()
     if package_path.is_relative_to(root / "src"):
@@ -32,8 +49,12 @@ async def main() -> None:
         )
         async with Client(
             create_server(workspace, storage_root=Path(directory) / "storage"),
-            extensions=[advertise(EXTENSION_ID, {"mimeTypes": [APP_MIME_TYPE]})],
+            extensions=[
+                advertise(EXTENSION_ID, {"mimeTypes": [APP_MIME_TYPE]}),
+                SkillsClientExtension(),
+            ],
         ) as client:
+            skill_count = await verify_skills(client, package_path.parent / "skills")
             tools = (await client.list_tools()).tools
             if not tools:
                 raise RuntimeError("Installed server exposes no tools.")
@@ -58,7 +79,7 @@ async def main() -> None:
                 raise RuntimeError("Installed server failed the workspace read smoke check.")
     print(
         f"Verified installed ForgeMCP {forgemcp.__version__}: "
-        f"{len(tools)} tools, {len(resources)} Apps resources."
+        f"{len(tools)} tools, {len(resources)} Apps resources, {skill_count} skills."
     )
 
 

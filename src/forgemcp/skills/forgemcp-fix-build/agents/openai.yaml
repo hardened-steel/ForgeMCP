@@ -1,0 +1,5 @@
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "forgemcp"
+      description: "ForgeMCP: reproducing CMake/compiler failures, editing files, and reading build logs."

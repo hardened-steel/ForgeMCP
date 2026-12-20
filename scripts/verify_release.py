@@ -7,9 +7,69 @@ import ast
 from email.parser import BytesParser
 import hashlib
 from pathlib import Path
+import stat
 import tarfile
 import tomllib
 import zipfile
+
+
+def skill_file_names(
+    archive: zipfile.ZipFile | tarfile.TarFile,
+    prefix: str,
+) -> set[str]:
+    """Reject duplicate paths, links and special files before reading skills by name."""
+    entries = archive.infolist() if isinstance(archive, zipfile.ZipFile) else archive.getmembers()
+    seen = set()
+    files = set()
+    for entry in entries:
+        name = entry.filename if isinstance(entry, zipfile.ZipInfo) else entry.name
+        if not name.startswith(prefix) and name != prefix.rstrip("/"):
+            continue
+        path = name.rstrip("/")
+        if path in seen:
+            raise ValueError(f"Duplicate skill entry: {name}.")
+        seen.add(path)
+        if isinstance(entry, zipfile.ZipInfo):
+            directory = entry.is_dir()
+            # ZIP writers can omit Unix file type bits.
+            kind = stat.S_IFMT(entry.external_attr >> 16)
+            valid = kind in (0, stat.S_IFDIR if directory else stat.S_IFREG)
+        else:
+            directory = entry.isdir()
+            valid = directory or entry.isfile()
+        if not valid:
+            raise ValueError(f"Unsupported skill entry: {name}.")
+        if not directory:
+            files.add(name)
+    return files
+
+
+def verify_skill_files(
+    skills: Path,
+    archive: zipfile.ZipFile | tarfile.TarFile,
+    prefix: str,
+) -> None:
+    """Check that the archive contains exactly the bundled skill files and bytes."""
+    expected = {
+        prefix + path.relative_to(skills).as_posix(): path
+        for path in skills.rglob("*")
+        if path.is_file()
+    }
+    if not any(name.endswith("/SKILL.md") for name in expected):
+        raise ValueError("The source tree has no bundled skills.")
+    actual = skill_file_names(archive, prefix)
+    if differences := expected.keys() ^ actual:
+        raise ValueError(f"Missing or unexpected skill files: {sorted(differences)}.")
+    for name, path in expected.items():
+        if isinstance(archive, zipfile.ZipFile):
+            member = archive.open(name)
+        else:
+            member = archive.extractfile(name)
+        if member is None:
+            raise ValueError(f"Unreadable skill file: {name}.")
+        with member:
+            if member.read() != path.read_bytes():
+                raise ValueError(f"Packaged skill file differs from source: {name}.")
 
 
 def verify_distributions(directory: Path, tag: str | None = None) -> list[Path]:
@@ -25,6 +85,7 @@ def verify_distributions(directory: Path, tag: str | None = None) -> list[Path]:
     if len(wheels) != 1 or len(sources) != 1:
         raise ValueError("Expected exactly one wheel and one source distribution.")
 
+    skills = root / "src" / "forgemcp" / "skills"
     with zipfile.ZipFile(wheels[0]) as wheel:
         names = set(wheel.namelist())
         metadata_paths = [
@@ -67,6 +128,7 @@ def verify_distributions(directory: Path, tag: str | None = None) -> list[Path]:
                         raise ValueError(f"Missing or empty packaged asset: {asset}.")
         if not any(name.endswith("/licenses/LICENSE") for name in names):
             raise ValueError("Wheel is missing its license file.")
+        verify_skill_files(skills, wheel, "forgemcp/skills/")
 
     with tarfile.open(sources[0]) as source:
         members = source.getnames()
@@ -97,6 +159,7 @@ def verify_distributions(directory: Path, tag: str | None = None) -> list[Path]:
         )
         if missing := required - names:
             raise ValueError(f"Source distribution is missing: {sorted(missing)}.")
+        verify_skill_files(skills, source, prefix + "src/forgemcp/skills/")
         if any(
             "node_modules" in name.split("/") or "__pycache__" in name.split("/")
             for name in names
@@ -128,7 +191,7 @@ def main() -> None:
             "".join(lines),
             encoding="utf-8",
         )
-    print("Verified package versions, assets, license, and source build inputs.")
+    print("Verified package versions, assets, skills, license, and source build inputs.")
 
 
 if __name__ == "__main__":

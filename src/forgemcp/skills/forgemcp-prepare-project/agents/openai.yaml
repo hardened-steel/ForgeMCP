@@ -1,0 +1,5 @@
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "forgemcp"
+      description: "ForgeMCP: toolset discovery, CMake profiles, and clangd preparation."

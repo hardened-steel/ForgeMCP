@@ -59,7 +59,7 @@ Before designing or changing a module, read:
   or ordinary helper methods with an underscore.
 - The protocol has one completion handler per server. A feature registers its local
   completion function with the `Complete` object passed to `register`.
-- MCP Python SDK 2.1 consumes Apps extensions while `MCPServer` is constructed. Keep
+- MCP Python SDK consumes Apps extensions while `MCPServer` is constructed. Keep
   the small, explicit public-binding mount in `server.py`; do not add a plugin layer
   to conceal that lifecycle.
 - Server instructions are the base instructions followed by the service class

@@ -1,0 +1,5 @@
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "forgemcp"
+      description: "ForgeMCP: attach, pause, threads, stacks, and safe detachment."

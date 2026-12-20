@@ -36,6 +36,7 @@ src/forgemcp/
   local_ipc/                    # same-user Windows pipes / Unix sockets and framing
   assets/*.html                 # generated single-file widgets
   icons/*                       # source icon files packaged with the server
+  skills/<name>/                # bundled SKILL.md and agents/openai.yaml
   <feature>/
     service.py                  # business logic, service class, MCP handlers
     errors.py                   # expected feature errors
@@ -78,7 +79,7 @@ interfaces and factories for hypothetical parsers or kit providers.
    directories as allowed working roots, then feature services with explicit dependencies.
 3. Create one `Apps` instance.
 4. Create one `Complete` completion collector.
-5. Construct `MCPServer(extensions=[apps], middleware=[history])`, composing its
+5. Construct `ForgeMCPServer(extensions=[apps, skills], middleware=[history])`, composing its
    instructions from the base text and every service class docstring.
 6. Call each service's single `register(mcp, apps, complete)` method.
 7. Mount the validated Apps tools and resources through their public bindings and
@@ -97,12 +98,30 @@ it does not start an administration Hub. The CLI creates a runtime and enables i
 admin bridge unless `--no-admin` is supplied. The internal Hub CLI branch runs
 before feature construction, so the Hub owns no workspace or toolchain services.
 
-Steps 3-7 are deliberately visible. MCP Python SDK 2.1 fixes extensions at server
+Steps 3-7 are deliberately visible. MCP Python SDK 2.4 fixes extensions at server
 construction and consumes their bindings at that point. The empty `Apps` extension is
 therefore supplied to the constructor for capability negotiation, then the bindings
 collected by service registration are mounted through the SDK's public APIs. This
 keeps one feature registration method without a generic plugin framework or private
 SDK access.
+
+The SDK's `Skills` extension loads the package-relative `skills/` directory
+once per runtime. The 15 workflows share the same catalog across stdio and
+the in-process client. The SDK parses frontmatter, builds manifests with byte
+sizes and SHA-256 digests, and handles `skills/list`, `skills/get`,
+`resources/directory/read` and file reads under `skill://<name>/`. The catalog
+uses only the installed package directory. The composition root registers
+any overlap with project or storage roots through `WorkspaceService.protect_path`.
+This preserves reads and blocks Workspace mutations, including moves of parent
+directories. Git and external processes retain their OS permissions. Only files
+intended for clients belong in a packaged skill directory. Evaluation reports
+stay outside the package.
+Hosts handle discovery and activation. The base instructions also describe
+the standard resource path for clients without a Skills catalog. Agents can
+choose among the `skill://<name>/SKILL.md` descriptions from `resources/list`
+and use `resources/read` with the selected URI. The instructions omit skill
+names and bodies. The server does not enforce this choice. Skill and resource
+requests are separate from `tools/call` and do not appear in the admin tool history.
 
 A service may depend on another service, but receives it in `__init__`. It never
 creates that dependency itself. This keeps tests local and makes application state
@@ -424,8 +443,9 @@ a list of its own result model: `CMakeConfigureResult`, `CMakeBuildResult`, or
 `CMakeTestResult`. `error` is the sole outcome field (null on success); there is no
 batch status, repeated operation name, or separate exit-code field. Configure adds
 known build/compilation-database paths, build adds parsed step counts, and test adds
-JUnit cases. Results carry `process_id` instead of copied output; use `process_get`
-for command logs. ToolSpec results retain exit codes for the service to interpret.
+JUnit cases. Use `process_get` for command logs only when the result carries a
+non-null `process_id`. Pre-launch failures report the unmet prerequisite in
+`error`. ToolSpec results retain exit codes for the service to interpret.
 Execution/parser failures after launch also retain the process identifier. CTest writes
 JUnit into a CMake-owned temporary directory under storage; parsed cases are returned
 before cleanup.
@@ -1367,7 +1387,9 @@ The sdist explicitly includes Python sources, frontend sources, the npm lockfile
 and the wheel build hook. Generated HTML and local npm dependencies are excluded.
 `python -m build` builds the wheel from the sdist; installing a wheel requires no Node.js.
 Release verification checks metadata, runtime version, and every statically declared
-Widget/IconFile asset. CI tests the installed wheel on Windows/Linux and Python
+Widget/IconFile asset. Both archives must contain the same skill files and bytes
+as the source tree. The verifier rejects duplicate skill paths, links and special
+files before comparing contents. CI tests the installed wheel on Windows/Linux and Python
 3.13/3.14, and exercises MCP resource availability through an isolated smoke check.
 Tag pushes create a draft GitHub release after those checks pass. PyPI publication
 is a separate manual workflow using existing release files and Trusted Publishing.

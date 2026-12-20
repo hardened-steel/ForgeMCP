@@ -102,6 +102,23 @@ def test_unusable_cache_preserves_cause_and_profile_recovery(request):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("operation", ["configure", "build", "test"])
+async def test_missing_toolset_reports_prerequisite_without_log(request, operation):
+    """Keep pre-launch failures actionable without suggesting a transcript lookup."""
+    scenario = request.getfixturevalue("setup")
+    scenario.service.definitions = (ProfileDefinition(name="custom", toolset="missing"),)
+    async with Client(server(scenario.service)) as client:
+        response = await client.call_tool(f"cmake_{operation}", {})
+    assert not response.is_error
+    result = response.structured_content["result"][0]
+    assert result["profile"] == "custom"
+    assert all(value in result["error"] for value in ("missing", "no toolset", "--cmake-profile"))
+    assert result["process_id"] is None
+    assert "process_get" not in response.content[0].text
+    getattr(scenario, operation).assert_not_awaited()
+
+
+@pytest.mark.anyio
 async def test_preset_failure_lists_available_names(request):
     """Use the already acquired preset catalog to explain a bad operator selection."""
     scenario = request.getfixturevalue("setup")
