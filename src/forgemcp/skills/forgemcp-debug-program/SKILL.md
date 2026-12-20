@@ -68,8 +68,9 @@ An investigation request does not by itself require source changes.
 
 - A `debugger_wait` timeout does not stop the program. To intentionally stop
   a running target, use `debugger_pause`, followed by `debugger_wait`.
-- If a control call fails or times out, first read `debugger_get`;
-  when necessary, use the indicated `adapter_process_id` with `process_get`.
+- If a control call fails or times out, first read `debugger_get` for the
+  retained session. Request details through `process_get` only when needed
+  and a non-null `adapter_process_id` is available.
   Do not blindly repeat launch/step/continue: the action may have taken effect.
 - Source in a stack location is marked `source_match=unverified`. Read an external
   `root/...` location only through the required Workspace confirmation.

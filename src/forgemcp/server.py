@@ -322,6 +322,17 @@ class ServerRuntime:
                         await bridge_task
 
 
+def bundled_skills(workspace: WorkspaceService) -> Skills:
+    """Protect the installed catalog wherever it overlaps a writable Workspace root."""
+    directory = Path(__file__).with_name("skills").resolve()
+    for root in (workspace.root, workspace.storage_root):
+        if directory.is_relative_to(root):
+            workspace.protect_path(workspace.workspace_path(directory))
+        elif root.is_relative_to(directory):
+            workspace.protect_path(workspace.workspace_path(root))
+    return Skills(directory)
+
+
 def create_runtime(
     workspace_root: Path | None = None,
     *,
@@ -446,7 +457,7 @@ def create_runtime(
         instructions=instructions,
         version=__version__,
         icons=[WorkspaceService.ICON.icon],
-        extensions=[apps, Skills(Path(__file__).with_name("skills"))],
+        extensions=[apps, bundled_skills(workspace)],
         lifespan=lifespan,
         middleware=[history],
     )

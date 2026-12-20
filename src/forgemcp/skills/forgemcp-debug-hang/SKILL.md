@@ -116,8 +116,9 @@ request rather than guessing another shape.
 
 ## Cleanup and limitations
 
-- After an uncertain attach/pause/continue result, first read `debugger_get`
-  and, when necessary, `process_get(adapter_process_id)`.
+- After an uncertain attach/pause/continue result, use `debugger_get` if
+  a session ID was returned. Request a log through `process_get` only if
+  needed and a non-null `adapter_process_id` is available.
   A wait result and the target's actual state are separate observations.
 - Close an attach session created for diagnosis through `debugger_close`
   to detach from the external target. Do not terminate its process instead.

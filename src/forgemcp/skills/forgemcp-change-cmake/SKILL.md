@@ -54,10 +54,10 @@ changes involving dependent globs may withdraw them conservatively. Call
 `cmake_configure` for affected profiles after editing. Background startup configure
 does not replace applying a change made later.
 
-Check each profile/preset result's `error`; on failure, read
-`process_get(process_id)` and correct the confirmed cause. One profile failing
-does not mean the others failed. Do not manually delete build trees as the first
-response.
+Check each profile or preset's `error` independently. On failure, read the log
+with `process_get` only if that result has a non-null `process_id`. Without an
+ID, use `error` to identify the missing prerequisite, such as an unavailable
+toolset. Correct the confirmed cause before considering build tree cleanup.
 
 A native preset must have a known managed build directory and a compilation
 database to provide a clangd context. ForgeMCP does not guess `binaryDir` from

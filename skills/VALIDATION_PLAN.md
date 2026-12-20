@@ -4,34 +4,9 @@ For native client discovery, use the [packaged skills](../src/forgemcp/skills/)
 and the [Codex discovery procedure](evaluations/CODEX_INSTRUCTIONS.md). Start with
 only the server connected. Supplying descriptions through a separate loader
 would bypass the discovery step. Keep local installation as a separate control.
-The November runs below tested selection from a supplied catalog.
-
-Status as of November 1, 2026: the first catalog skill, `forgemcp-explore-cpp`,
-has completed structural validation, two historical explicit-use scenarios,
-and one automatic-selection run. Selection passed in the latter, but workflow
-adherence failed because semantic navigation tools were omitted. Its
-[automatic-selection report](evaluations/forgemcp-explore-cpp-implicit.md) and
-[earlier report](evaluations/forgemcp-explore-cpp.md) record evidence and limits.
-The second skill, `forgemcp-prepare-project`, passed one automatic-selection
-readiness scenario with a usable profile and a deliberately failing profile;
-its [report](evaluations/forgemcp-prepare-project-implicit.md) records the
-evidence and coverage limits. The remaining 13 have completed one sequential
-automatic-selection run each: 8 passed, 3 passed with notes, and 2 were partial.
-All 13 expected skills were loaded. The [series report](evaluations/REMAINING_SKILLS.md)
-contains 209 actual executor MCP calls and the individual findings. Skill
-bodies were not changed during that initial evaluation series; this plan remains
-the protocol for future requested cases, not a claim of exhaustive coverage.
-The 15 drafts and their purposes are listed in [CATALOG.md](CATALOG.md).
-
-November 2 update: the user authorized targeted edits and three repeated runs
-for each of the six problematic skills, with further repair/retesting until
-satisfactory. The [revalidation plan](evaluations/REVALIDATION_PLAN.md) defines
-the observable criteria and streak-reset rule. The completed series contains
-30 fresh sequential attempts and 549 actual MCP tool calls. All six final body
-revisions met the three-consecutive-pass criterion; six failed attempts and
-successful earlier revisions remain visible. [Results](evaluations/REVALIDATION.md)
-preserve every attempt separately from the historical reports and distinguish
-published acceptance criteria from literal adherence to every example step.
+The [baseline report](evaluations/CODEX_NATIVE.md) includes the original
+prompts for navigation and impact assessment. The [catalog](CATALOG.md)
+describes the intended use of all 15 skills.
 
 The goal is to establish whether each skill helps an agent solve its task
 through ForgeMCP: selecting appropriate tools and arguments, accounting for
@@ -113,9 +88,7 @@ Perform common environment preparation once. Perform each skill's structural
 and contract checks as part of its own sequential evaluation cycle:
 
 1. Connect a current ForgeMCP with the debugger. Record its commit/version,
-   client, model, OS, operator profiles, and toolsets. This chat's checkout
-   at `6e55735` cannot evaluate debugger skills. The drafts are based on
-   `main` at `0fe6f2f9f054c4e64857c0bc3fe57215b195e242`.
+   client, model, OS, operator profiles, and toolsets.
 2. Obtain the actual MCP tool catalog, instructions, and schemas. Match the
    current skill's tool names, fields, enum values, and limits to that server.
    If the API changed, update the draft before running its scenario.
@@ -145,8 +118,6 @@ This plan does not start evaluations or install drafts.
 
 Every behavioral evaluation includes implicit selection and subsequent execution.
 Do not use an explicit `$skill-name` invocation as the normal evaluation path.
-The two earlier explicit-use runs are historical execution checks; they do not
-establish automatic selection.
 
 For routing, present skill names/descriptions as normal discovery metadata,
 without preloading all skill bodies. Give one natural request without a skill

@@ -49,9 +49,10 @@ inputs, call `cmake_configure` for selected profiles, then refresh analysis IDs.
 - First localize the problem with the smallest set of profiles, then perform the
   appropriate configure → build → test sequence in other applicable profiles.
   `cmake_test.names` accepts exact CTest names, not regex.
-- Check each result's `error` separately, retaining profile, preset, configuration,
-  and process_id. Obtain logs through `process_get`, starting with a bounded excerpt
-  and expanding it according to the messages found.
+- Check each result's `error` separately, retaining profile, preset and configuration.
+  Call `process_get` only when that result has a non-null `process_id`. Start with
+  a bounded excerpt and expand it as needed. Without an ID, check `error` for
+  missing prerequisites.
 - Relate the semantic results retained above to the build/test observations.
   Identical diagnostics or signatures do not prove identical runtime behavior.
 

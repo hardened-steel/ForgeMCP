@@ -41,7 +41,7 @@ do not guess an option name.
    schema. Waiting for stdin is incompatible with this execution method:
    stdin is closed. Do not disable time bounds to investigate a hang.
 5. Call `cmake_run_test` once with the prepared executable, arguments, cwd,
-   and timeout; retain the returned canonical paths and `process_id`.
+   and timeout. Retain the canonical paths and any returned `process_id`.
 
 ## Read the outcome
 
@@ -49,9 +49,11 @@ do not guess an option name.
 in `error`. The result does not establish how many cases passed: the tool
 does not interpret framework output or produce JUnit cases.
 
-Read stdout/stderr through `process_get` with the returned ForgeMCP
-`process_id`, not an OS PID. The default is the last 100 lines; choose
-a suitable range and `max_bytes` if the message is outside that selection.
+Read stdout/stderr through `process_get` only with a non-null ForgeMCP
+`process_id`. Never substitute an OS PID. If launch failed without an ID,
+diagnose the prerequisite in `error` and report that the test did not run.
+The default log excerpt covers the last 100 lines. Choose a suitable range
+and `max_bytes` if the message is outside that selection.
 After restart, old IDs and this session's retained logs are unavailable.
 
 Direct execution inherits the server environment. It does not apply
@@ -68,7 +70,7 @@ First state the evidence and alternative; do not bypass access/approval denials.
 
 ## Result
 
-State the executable, arguments, cwd, actual outcome, and relevant log excerpt.
+State the executable, arguments, cwd, actual outcome and any relevant log excerpt.
 Separate observed process completion from conclusions about test cases.
 If the original scenario was only partially reproduced, identify conditions
 that did not match.

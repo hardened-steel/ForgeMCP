@@ -246,9 +246,14 @@ or unavailability before using alternatives. Preserve existing project instructi
 
 The wheel includes 15 English workflows for C++ navigation, project setup,
 builds, tests, code changes, impact assessment and LLDB debugging. The
-[catalog](skills/CATALOG.md) lists example requests and expected outcomes.
+[catalog](https://github.com/hardened-steel/ForgeMCP/blob/main/skills/CATALOG.md)
+lists example requests and expected outcomes.
 The server loads these instructions from its installed package at startup.
-Files in the connected C++ project cannot add or override a bundled skill.
+It ignores project-local skill catalogs. Workspace tools can read the installed
+catalog but cannot change it, even when the package is inside the project or
+storage root. For isolation, install ForgeMCP outside both roots and keep
+the installation read-only to project processes. Workspace protection does
+not restrict external programs or Git operations.
 
 Hosts that support [Skills over MCP](https://py.sdk.modelcontextprotocol.io/advanced/skills/)
 can discover the catalog with `skills/list`, look up an entry with `skills/get`
@@ -260,14 +265,15 @@ the server does not install skills into the client's local directories.
 For clients with ordinary MCP resource support, the server instructions
 ask the agent to list the resources, select a matching `skill://<name>/SKILL.md`
 by description and read it before using tools. This worked for navigation and
-impact assessment in [Codex CLI 0.179.0-alpha.5.1](skills/evaluations/CODEX_INSTRUCTIONS.md)
-without a local copy. The [earlier check](skills/evaluations/CODEX_NATIVE.md)
+impact assessment in [Codex CLI 0.179.0-alpha.5.1](https://github.com/hardened-steel/ForgeMCP/blob/main/skills/evaluations/CODEX_INSTRUCTIONS.md)
+without a local copy. The [earlier check](https://github.com/hardened-steel/ForgeMCP/blob/main/skills/evaluations/CODEX_NATIVE.md)
 found no automatic `skills/list` requests. Resource access depends on the
 client and the agent's choice. Restart the server and open a fresh session
 after updating.
 
 If a client requires local files, copy the 15 `forgemcp-*` directories from
-[the package](src/forgemcp/skills/) into your C++ project's `.agents/skills/`.
+[the package](https://github.com/hardened-steel/ForgeMCP/tree/main/src/forgemcp/skills)
+into your C++ project's `.agents/skills/`.
 Keep the MCP server connected as `forgemcp`.
 
 ## Workspace files and storage
@@ -461,8 +467,10 @@ Configuration must precede building, and building must precede testing. Profiles
 run sequentially; one failed execution does not suppress later executions.
 Each tool returns its own list of per-profile/preset results. The sole outcome
 field is `error`: null means success, otherwise it explains the failure (including
-the exit code for a failed command). Results include `process_id` for reading
-command output through `process_get`; they do not duplicate logs. Configure returns the build-directory and compilation-database paths
+the exit code for a failed command). Read command output through `process_get`
+only when the result includes a non-null `process_id`. If a prerequisite
+prevented launch, inspect `error` for the required correction.
+Configure returns the build-directory and compilation-database paths
 when known; build returns parsed step counts when available; test returns JUnit cases.
 Full process transcripts remain in the process module; CMake results contain no
 transcript links. The default command timeout is 600 seconds per execution and

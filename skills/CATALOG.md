@@ -7,41 +7,9 @@ based on 0.5.1, publishes them through MCP Python SDK 2.4.0. See the
 server instructions and the [earlier Codex report](evaluations/CODEX_NATIVE.md)
 for the baseline without that guidance.
 
-## Earlier evaluations
-
-Prepared for review on November 1, 2026. All skill instructions, descriptions,
-dependency metadata, and collection documents are in English. The first skill,
-`forgemcp-explore-cpp`, passed structural validation and two earlier explicit-use
-scenarios. A subsequent single run with GPT-6 Luna at its default `medium`
-effort confirmed automatic selection, but failed the complete workflow because
-the executor omitted semantic definition/reference tools. See the
-[automatic-selection report](evaluations/forgemcp-explore-cpp-implicit.md) and
-[earlier report](evaluations/forgemcp-explore-cpp.md) for evidence and limits.
-The second skill, `forgemcp-prepare-project`, passed one automatic-selection
-readiness scenario with both a usable and a deliberately blocked operator
-profile; see its [report](evaluations/forgemcp-prepare-project-implicit.md).
-The remaining 13 skills completed one sequential automatic-selection run each:
-8 passed, 3 passed with notes, and 2 were partial because semantic workflow
-steps were skipped despite successful practical task outcomes. All 13 loaded
-the expected skill; their 209 actual MCP tool calls and individual outcomes
-are recorded in the [series report](evaluations/REMAINING_SKILLS.md). Each skill
-directory contains `SKILL.md` and declares the `forgemcp` MCP dependency in
-`agents/openai.yaml`.
-
-On November 2, six bodies received targeted revisions in response to those
-findings. The completed sequential revalidation used 30 fresh GPT-6 Luna / medium
-attempts and 549 actual MCP tool calls. All six final revisions obtained three
-consecutive passing automatic-selection runs each; six failed attempts and
-successful superseded revisions remain in the record. See the
-[revalidation plan](evaluations/REVALIDATION_PLAN.md) and
-[results](evaluations/REVALIDATION.md). Historical outcomes above refer to
-the earlier body revisions; the final criterion is repeatability in these
-acceptance scenarios, not literal adherence to every example sequence.
-
-The November evaluations above used
-an explicit catalog loader and a server at commit
-`0fe6f2f9f054c4e64857c0bc3fe57215b195e242`. They measured automatic selection
-from supplied descriptions. Native discovery by a client is a separate check.
+Each skill directory contains `SKILL.md` and declares its `forgemcp` MCP
+dependency in `agents/openai.yaml`. The two Codex reports cover discovery
+for all 15 skills and task execution for navigation and impact assessment.
 
 ## All skills
 

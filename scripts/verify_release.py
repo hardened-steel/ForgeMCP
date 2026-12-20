@@ -7,9 +7,41 @@ import ast
 from email.parser import BytesParser
 import hashlib
 from pathlib import Path
+import stat
 import tarfile
 import tomllib
 import zipfile
+
+
+def skill_file_names(
+    archive: zipfile.ZipFile | tarfile.TarFile,
+    prefix: str,
+) -> set[str]:
+    """Reject duplicate paths, links and special files before reading skills by name."""
+    entries = archive.infolist() if isinstance(archive, zipfile.ZipFile) else archive.getmembers()
+    seen = set()
+    files = set()
+    for entry in entries:
+        name = entry.filename if isinstance(entry, zipfile.ZipInfo) else entry.name
+        if not name.startswith(prefix) and name != prefix.rstrip("/"):
+            continue
+        path = name.rstrip("/")
+        if path in seen:
+            raise ValueError(f"Duplicate skill entry: {name}.")
+        seen.add(path)
+        if isinstance(entry, zipfile.ZipInfo):
+            directory = entry.is_dir()
+            # ZIP writers can omit Unix file type bits.
+            kind = stat.S_IFMT(entry.external_attr >> 16)
+            valid = kind in (0, stat.S_IFDIR if directory else stat.S_IFREG)
+        else:
+            directory = entry.isdir()
+            valid = directory or entry.isfile()
+        if not valid:
+            raise ValueError(f"Unsupported skill entry: {name}.")
+        if not directory:
+            files.add(name)
+    return files
 
 
 def verify_skill_files(
@@ -25,13 +57,7 @@ def verify_skill_files(
     }
     if not any(name.endswith("/SKILL.md") for name in expected):
         raise ValueError("The source tree has no bundled skills.")
-    if isinstance(archive, zipfile.ZipFile):
-        names = archive.namelist()
-    else:
-        names = [member.name for member in archive.getmembers() if member.isfile()]
-    actual = {
-        name for name in names if name.startswith(prefix) and not name.endswith("/")
-    }
+    actual = skill_file_names(archive, prefix)
     if differences := expected.keys() ^ actual:
         raise ValueError(f"Missing or unexpected skill files: {sorted(differences)}.")
     for name, path in expected.items():

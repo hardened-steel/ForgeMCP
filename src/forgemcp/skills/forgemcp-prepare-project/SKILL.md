@@ -40,9 +40,9 @@ external `root/...` reads require elicitation, and external writes are forbidden
    a loop: explicit configure waits for the shared CMake lock and can repeat
    work from the startup batch. A completed, usable startup configure does not
    need to be repeated merely to satisfy a formal step.
-6. Inspect every configure result: `error=null` means success; another value
-   explains failure. Read logs through `process_get` using the returned
-   ForgeMCP `process_id`; it is not an operating-system PID.
+6. Inspect every configure result. A null `error` means success. Call
+   `process_get` only with a non-null ForgeMCP `process_id`. Never substitute
+   an OS PID. Without an ID, check `error` for missing prerequisites.
 7. If the task includes building and testing, run `cmake_build` followed by
    `cmake_test` for selected profiles. Obtain target/test names from the project
    and available results; do not invent target-discovery commands.

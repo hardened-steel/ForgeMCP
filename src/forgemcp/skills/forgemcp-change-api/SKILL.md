@@ -67,8 +67,9 @@ builds or checks, respect that limit and list the remaining plan.
 
 CMake profiles are selected by name; clangd configurations use IDs from discovery.
 Do not treat them as interchangeable. For CMake, omission/null means all profiles;
-`profiles=[]` is invalid. Check each result's `error` and obtain its log through
-`process_get(process_id)`.
+`profiles=[]` is invalid. Check each result's `error`. Call `process_get` only
+when that result has a non-null `process_id`. Without an ID, identify the
+unmet prerequisite from `error`.
 
 Report the new contract, updated consumers, compatibility decisions, and checks
 actually performed. Empty references or absent diagnostics do not prove that the

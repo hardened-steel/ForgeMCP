@@ -29,13 +29,13 @@ for the agent.
    and results. If preparation is absent or outdated, run `cmake_configure`
    for the selected profile, then `cmake_build` for the required targets.
    Omit `targets` to use defaults; `targets=[]` is an error.
-3. Read each result's `error` separately and obtain its log through
-   `process_get` with its `process_id`. Success in another profile does not
-   hide failure in the required one. Do not look for a nonexistent common
-   status/exit_code field in the CMake result.
-4. Locate the first meaningful cause in the chain, rather than the build
-   runner's final message. By default, `process_get` returns the last 100 lines;
-   if the cause is absent, request the beginning or a suitable range with
+3. Check each result's `error` separately. Call `process_get` only when that
+   result has a non-null `process_id`. Without an ID, diagnose the prerequisite
+   reported in `error`. Success in another profile does not hide failure in the
+   required one. CMake has no common status/exit_code field.
+4. When a log is available, locate the first meaningful cause in the chain.
+   By default, `process_get` returns the last 100 lines.
+   If the cause is absent, request the beginning or a suitable range with
    a reasonable `max_bytes`. Keep the log associated with its profile/preset.
 5. Distinguish configure/generate errors, compilation errors, linking errors,
    attempts to launch a missing dependency, and timeouts. A missing include,

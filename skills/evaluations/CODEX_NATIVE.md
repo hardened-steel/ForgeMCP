@@ -97,5 +97,4 @@ excluded from the completed runs.
 
 This checks protocol delivery for all 15 skills and automatic behavior on two
 tasks in one CLI build. Other hosts, future versions and the remaining task
-scenarios need their own checks. The [earlier evaluations](REVALIDATION.md)
-used an explicitly supplied catalog and measured a different step.
+scenarios need their own checks.

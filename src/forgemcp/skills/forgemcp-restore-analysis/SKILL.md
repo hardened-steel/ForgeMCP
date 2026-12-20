@@ -42,8 +42,9 @@ read external `root/...` locations only with SDK elicitation.
 
 ## Restore according to the cause
 
-For outdated or unknown inputs, run `cmake_configure` for the required profile,
-read all its results, and inspect `process_get` logs using `process_id`.
+For outdated or unknown inputs, run `cmake_configure` for the required profile
+and check every result. Request logs through `process_get` only for results
+with a non-null `process_id`. Otherwise inspect `error` for missing prerequisites.
 A nonempty `profiles` selects a subset; omit/null selects all, while
 `profiles=[]` is an error. Do not repeat successful startup configure when
 the required context has already appeared.

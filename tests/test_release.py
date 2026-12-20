@@ -4,6 +4,7 @@ from email.message import EmailMessage
 import io
 from pathlib import Path
 import runpy
+import stat
 import tarfile
 import tomllib
 import zipfile
@@ -106,6 +107,62 @@ def test_release_rejects_invalid_wheel(
         for path, content in files.items():
             wheel.writestr(path, content)
     with pytest.raises(ValueError, match=error):
+        verify_distributions(distributions)
+
+
+def test_release_rejects_duplicate_wheel_skill(distributions: Path) -> None:
+    """Reject duplicate paths even when both copies match the source."""
+    name = "forgemcp/skills/forgemcp-debug-hang/SKILL.md"
+    with zipfile.ZipFile(distributions / "package.whl", "a") as wheel:
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            wheel.writestr(name, wheel.read(name))
+    with pytest.raises(ValueError, match="Duplicate skill entry.*forgemcp-debug-hang/SKILL"):
+        verify_distributions(distributions)
+
+
+def test_release_rejects_wheel_skill_symlink(distributions: Path) -> None:
+    """Check Unix file types in wheel entries even on Windows."""
+    link = zipfile.ZipInfo("forgemcp/skills/forgemcp-debug-hang/alias")
+    link.create_system = 3
+    link.external_attr = (stat.S_IFLNK | 0o777) << 16
+    with zipfile.ZipFile(distributions / "package.whl", "a") as wheel:
+        wheel.writestr(link, "SKILL.md")
+    with pytest.raises(ValueError, match="Unsupported skill entry.*forgemcp-debug-hang/alias"):
+        verify_distributions(distributions)
+
+
+@pytest.mark.parametrize(
+    ("kind", "name", "error"),
+    [
+        (tarfile.REGTYPE, "SKILL.md", "Duplicate skill entry"),
+        (tarfile.SYMTYPE, "alias", "Unsupported skill entry"),
+        (tarfile.LNKTYPE, "alias", "Unsupported skill entry"),
+    ],
+)
+def test_release_rejects_shadowed_or_linked_source_skills(
+    distributions: Path,
+    kind: bytes,
+    name: str,
+    error: str,
+) -> None:
+    """Prepend a stale file or an extra link before the valid source entries."""
+    path = distributions / "package.tar.gz"
+    original = io.BytesIO(path.read_bytes())
+    prefix = "package/src/forgemcp/skills/forgemcp-debug-hang/"
+    entry = tarfile.TarInfo(prefix + name)
+    entry.type = kind
+    with tarfile.open(path, "w:gz") as source:
+        if entry.isfile():
+            entry.size = len(b"stale")
+            source.addfile(entry, io.BytesIO(b"stale"))
+        else:
+            entry.linkname = "SKILL.md" if entry.issym() else prefix + "SKILL.md"
+            source.addfile(entry)
+        with tarfile.open(fileobj=original) as clean:
+            for member in clean:
+                with clean.extractfile(member) as content:
+                    source.addfile(member, content)
+    with pytest.raises(ValueError, match=f"{error}.*{prefix}{name}"):
         verify_distributions(distributions)
 
 

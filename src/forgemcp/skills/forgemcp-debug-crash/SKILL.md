@@ -94,8 +94,9 @@ specific schema and correct the request rather than guessing another shape.
 
 - A wait timeout leaves the target running. If needed, use `debugger_pause`
   and wait on its execution; do not wait indefinitely for a failure.
-- After an uncertain control call, first use `debugger_get`, then a bounded
-  `process_get(adapter_process_id)` if necessary.
+- After an uncertain control call, first use `debugger_get` for the retained
+  session. Request a bounded `process_get` excerpt only if necessary and
+  the session has a non-null `adapter_process_id`.
   Do not repeat launch/continue/step before establishing the state.
 - For a fix, obtain a new reproducible build and a new session.
   Check the original failure scenario and relevant tests if this falls within

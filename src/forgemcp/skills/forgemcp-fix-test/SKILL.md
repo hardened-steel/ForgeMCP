@@ -32,9 +32,10 @@ external reads require SDK elicitation.
 4. Inspect `error` and `tests` for each profile/preset. Ensure the required
    case was present and actually ran; an empty report, skipped, or not_run
    does not confirm that the required test passed.
-5. Read logs through `process_get` with the result's ForgeMCP `process_id`.
-   Choose a bounded line/time range and `max_bytes`; if the tail does not
-   contain the cause, read the necessary earlier excerpt in sequence.
+5. Call `process_get` only for a result with a non-null `process_id`. Choose
+   a bounded line/time range and `max_bytes`. If the tail omits the cause,
+   read the relevant earlier excerpt. Without an ID, check `error` for unmet
+   prerequisites before diagnosing a test failure.
 
 ## Localize the cause
 

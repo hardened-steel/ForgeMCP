@@ -110,8 +110,12 @@ once per runtime. The 15 workflows share the same catalog across stdio and
 the in-process client. The SDK parses frontmatter, builds manifests with byte
 sizes and SHA-256 digests, and handles `skills/list`, `skills/get`,
 `resources/directory/read` and file reads under `skill://<name>/`. The catalog
-never scans the project or storage root. Only files intended for clients belong
-in a packaged skill directory. Evaluation reports stay outside the package.
+uses only the installed package directory. The composition root registers
+any overlap with project or storage roots through `WorkspaceService.protect_path`.
+This preserves reads and blocks Workspace mutations, including moves of parent
+directories. Git and external processes retain their OS permissions. Only files
+intended for clients belong in a packaged skill directory. Evaluation reports
+stay outside the package.
 Hosts handle discovery and activation. The base instructions also describe
 the standard resource path for clients without a Skills catalog. Agents can
 choose among the `skill://<name>/SKILL.md` descriptions from `resources/list`
@@ -439,8 +443,9 @@ a list of its own result model: `CMakeConfigureResult`, `CMakeBuildResult`, or
 `CMakeTestResult`. `error` is the sole outcome field (null on success); there is no
 batch status, repeated operation name, or separate exit-code field. Configure adds
 known build/compilation-database paths, build adds parsed step counts, and test adds
-JUnit cases. Results carry `process_id` instead of copied output; use `process_get`
-for command logs. ToolSpec results retain exit codes for the service to interpret.
+JUnit cases. Use `process_get` for command logs only when the result carries a
+non-null `process_id`. Pre-launch failures report the unmet prerequisite in
+`error`. ToolSpec results retain exit codes for the service to interpret.
 Execution/parser failures after launch also retain the process identifier. CTest writes
 JUnit into a CMake-owned temporary directory under storage; parsed cases are returned
 before cleanup.
@@ -1382,7 +1387,9 @@ The sdist explicitly includes Python sources, frontend sources, the npm lockfile
 and the wheel build hook. Generated HTML and local npm dependencies are excluded.
 `python -m build` builds the wheel from the sdist; installing a wheel requires no Node.js.
 Release verification checks metadata, runtime version, and every statically declared
-Widget/IconFile asset. CI tests the installed wheel on Windows/Linux and Python
+Widget/IconFile asset. Both archives must contain the same skill files and bytes
+as the source tree. The verifier rejects duplicate skill paths, links and special
+files before comparing contents. CI tests the installed wheel on Windows/Linux and Python
 3.13/3.14, and exercises MCP resource availability through an isolated smoke check.
 Tag pushes create a draft GitHub release after those checks pass. PyPI publication
 is a separate manual workflow using existing release files and Trusted Publishing.

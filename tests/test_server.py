@@ -170,6 +170,46 @@ async def test_bundled_skills_ignore_workspace_instructions(cpp_acceptance_proje
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("area", ["project", "storage"])
+async def test_bundled_skills_are_read_only_in_managed_roots(
+    cpp_acceptance_project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    area: str,
+) -> None:
+    """Keep installed skills readable while blocking edits and moves of their parents."""
+    storage = cpp_acceptance_project.parent / "storage"
+    root = cpp_acceptance_project if area == "project" else storage
+    package = root / ".venv" / "forgemcp"
+    skill = package / "skills" / "example" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    original = "---\nname: example\ndescription: Example workflow\n---\nRead me.\n"
+    skill.write_bytes(original.encode())
+    monkeypatch.setattr("forgemcp.server.__file__", str(package / "server.py"))
+    path = f"{area}/.venv/forgemcp/skills/example/SKILL.md"
+    async with Client(create_server(cpp_acceptance_project, storage_root=storage)) as client:
+        resource = await client.read_resource("skill://example/SKILL.md")
+        assert resource.contents[0].text == original
+        read = await client.call_tool("workspace_read_file", {"path": path})
+        assert read.structured_content["text"] == original
+        write = await client.call_tool("workspace_write_file", {"path": path, "text": "changed"})
+        assert write.is_error
+        assert "path=" in write.content[0].text and "protected" in write.content[0].text
+        move = await client.call_tool(
+            "workspace_move",
+            {"source": f"{area}/.venv", "destination": f"{area}/moved"},
+        )
+        assert move.is_error
+        assert "source=" in move.content[0].text and "protected" in move.content[0].text
+        assert skill.read_bytes() == original.encode()
+        assert not (root / "moved").exists()
+        sibling = await client.call_tool(
+            "workspace_write_file",
+            {"path": f"{area}/.venv/notes.txt", "text": "ok"},
+        )
+        assert not sibling.is_error
+
+
+@pytest.mark.anyio
 async def test_bundled_skills_are_discoverable_without_skills_extension(
     cpp_acceptance_project,
 ):

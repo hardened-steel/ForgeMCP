@@ -76,8 +76,9 @@ require live reproduction or an exactly matching build.
   Do not reconstruct missing data or optimized-out values through guesswork.
 - Do not call continue, step, pause, or breakpoint mutations for a dump session.
   It has no live target to resume, and this mode is intended for inspection only.
-- On a compatibility error, preserve its type and inspect the relevant inputs/symbols;
-  read a bounded `process_get(adapter_process_id)` when necessary.
+- On a compatibility error, preserve its type and inspect the relevant inputs
+  and symbols. Use `process_get` for a bounded excerpt only if necessary and
+  a non-null `adapter_process_id` is available.
   Do not try arbitrary executables or debugger commands without supporting evidence.
 - After the investigation, call `debugger_close` for the dump session you created.
   A successful result normally contains `target_outcome=released`; assess

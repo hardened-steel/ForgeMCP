@@ -66,9 +66,9 @@ after every line is unnecessary.
 2. Build the required targets through `cmake_build`, then run related tests through
    `cmake_test`. `names` are exact CTest names. After localizing the issue, check
    applicable available profiles and note coverage limits.
-3. Check every result's `error` and read details through `process_get` using its
-   `process_id`. Compilation errors and failing tests are project outcomes;
-   they do not permit bypassing ForgeMCP.
+3. Check every result's `error`. Use `process_get` only when the result has a
+   non-null `process_id`. Otherwise check `error` for missing prerequisites.
+   Compilation errors and failing tests do not permit bypassing ForgeMCP.
 4. When runtime behavior is unclear, use discovered debugger tools if appropriate
    to the task. Debugging does not replace building and testing the result.
 
