@@ -1,8 +1,8 @@
 # ForgeMCP skills
 
 The [15 packaged skills](../src/forgemcp/skills/) are the source for the
-server catalog and optional local installation. This build of ForgeMCP,
-based on 0.5.1, publishes them through MCP Python SDK 2.4.0. See the
+server catalog and optional local installation. Starting with 0.5.2,
+ForgeMCP publishes them through the MCP Python SDK's Skills extension. See the
 [resource discovery check](evaluations/CODEX_INSTRUCTIONS.md) for the current
 server instructions and the [earlier Codex report](evaluations/CODEX_NATIVE.md)
 for the baseline without that guidance.
