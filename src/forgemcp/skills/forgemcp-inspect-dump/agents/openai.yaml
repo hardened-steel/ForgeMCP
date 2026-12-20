@@ -1,0 +1,5 @@
+dependencies:
+  tools:
+    - type: "mcp"
+      value: "forgemcp"
+      description: "ForgeMCP: user-mode dump inspection, stacks, symbols, and available memory."

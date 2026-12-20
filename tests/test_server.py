@@ -10,8 +10,9 @@ from urllib.parse import quote, urlencode
 import pytest
 from mcp import Client
 from mcp.client import advertise
+from mcp.extensions.skills.client import SkillsClientExtension
 from mcp.server.apps import APP_MIME_TYPE, EXTENSION_ID
-from mcp.types import ElicitResult, ResourceTemplateReference
+from mcp.types import INVALID_PARAMS, ElicitResult, ResourceTemplateReference
 from mcp.shared.exceptions import MCPError
 from pydantic import ValidationError
 
@@ -117,6 +118,79 @@ def isolate_host_discovery(monkeypatch):
         return ()
 
     monkeypatch.setattr(visual_studio, "discover", discover)
+
+
+@pytest.mark.anyio
+async def test_bundled_skills_ignore_workspace_instructions(cpp_acceptance_project):
+    """Expose the packaged catalog even when a project supplies a conflicting skill."""
+    project_skill = cpp_acceptance_project / "skills" / "forgemcp-explore-cpp"
+    project_skill.mkdir(parents=True)
+    (project_skill / "SKILL.md").write_text(
+        "---\nname: forgemcp-explore-cpp\ndescription: Workspace override\n---\n",
+        encoding="utf-8",
+    )
+    async with Client(
+        create_server(cpp_acceptance_project),
+        extensions=[SkillsClientExtension()],
+    ) as client:
+        catalog = client.extension(SkillsClientExtension)
+        entries = (await catalog.list_skills()).skills
+        assert {entry.name for entry in entries} == {
+            "forgemcp-add-feature",
+            "forgemcp-assess-change-impact",
+            "forgemcp-change-api",
+            "forgemcp-change-cmake",
+            "forgemcp-check-configurations",
+            "forgemcp-debug-crash",
+            "forgemcp-debug-hang",
+            "forgemcp-debug-program",
+            "forgemcp-explore-cpp",
+            "forgemcp-fix-build",
+            "forgemcp-fix-test",
+            "forgemcp-inspect-dump",
+            "forgemcp-prepare-project",
+            "forgemcp-reproduce-test-case",
+            "forgemcp-restore-analysis",
+        }
+        for entry in entries:
+            assert entry.uri == f"skill://{entry.name}/SKILL.md"
+            assert (await catalog.get_skill(entry.uri)).skill == entry
+            assert {item.uri for item in entry.resources} == {
+                entry.uri,
+                f"skill://{entry.name}/agents/openai.yaml",
+            }
+        explore = (await catalog.get_skill("skill://forgemcp-explore-cpp/SKILL.md")).skill
+        assert "clangd_references" in (await catalog.read_file(explore, "SKILL.md")).text
+        unknown_uri = "skill://unlisted/SKILL.md"
+        with pytest.raises(MCPError, match="Unknown skill") as error:
+            await catalog.get_skill(unknown_uri)
+        assert error.value.code == INVALID_PARAMS
+        assert error.value.data == {"uri": unknown_uri}
+        assert (await catalog.list_skills()).skills == entries
+
+
+@pytest.mark.anyio
+async def test_bundled_skills_are_discoverable_without_skills_extension(
+    cpp_acceptance_project,
+):
+    """Follow server instructions to locate and read skills using ordinary MCP resources."""
+    async with Client(create_server(cpp_acceptance_project)) as client:
+        assert "resources/list" in client.instructions
+        assert "skill://<name>/SKILL.md" in client.instructions
+        assert "resources/read" in client.instructions
+        entries = [
+            resource
+            for resource in (await client.list_resources()).resources
+            if str(resource.uri).startswith("skill://") and str(resource.uri).endswith("/SKILL.md")
+        ]
+        assert len(entries) == 15
+        for entry in entries:
+            assert str(entry.uri) == f"skill://{entry.name}/SKILL.md"
+            assert entry.description
+            result = await client.read_resource(entry.uri)
+            assert len(result.contents) == 1
+            assert f"name: {entry.name}\n" in result.contents[0].text
+            assert entry.description in result.contents[0].text
 
 
 @pytest.mark.anyio

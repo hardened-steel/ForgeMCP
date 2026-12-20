@@ -18,12 +18,17 @@ verify_distributions = runpy.run_path(
 PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
 
 
-@pytest.fixture
-def distributions(tmp_path: Path) -> Path:
+@pytest.fixture(name="distributions")
+def make_distributions(tmp_path: Path) -> Path:
     """Create small archives with real release metadata and source file names."""
     metadata = EmailMessage()
     metadata["Name"] = PROJECT["name"]
     metadata["Version"] = PROJECT["version"]
+    skills = {
+        path.relative_to(ROOT).as_posix(): path.read_bytes()
+        for path in (ROOT / "src" / "forgemcp" / "skills").rglob("*")
+        if path.is_file()
+    }
     with zipfile.ZipFile(tmp_path / "package.whl", "w") as wheel:
         wheel.writestr("forge_cpp_mcp.dist-info/METADATA", metadata.as_bytes())
         wheel.writestr(
@@ -31,6 +36,8 @@ def distributions(tmp_path: Path) -> Path:
             f'__version__ = "{PROJECT["version"]}"\n',
         )
         wheel.writestr("forge_cpp_mcp.dist-info/licenses/LICENSE", "MIT")
+        for name, content in skills.items():
+            wheel.writestr(name.removeprefix("src/"), content)
     required = {
         "hatch_build.py",
         "pyproject.toml",
@@ -51,8 +58,8 @@ def distributions(tmp_path: Path) -> Path:
         for path in (ROOT / "frontend").glob("*.html")
     )
     with tarfile.open(tmp_path / "package.tar.gz", "w:gz") as source:
-        for name in sorted(required | {"PKG-INFO"}):
-            content = metadata.as_bytes() if name == "PKG-INFO" else b"source\n"
+        for name in sorted(required | skills.keys() | {"PKG-INFO"}):
+            content = metadata.as_bytes() if name == "PKG-INFO" else skills.get(name, b"source\n")
             member = tarfile.TarInfo("package/" + name)
             member.size = len(content)
             source.addfile(member, io.BytesIO(content))
@@ -74,18 +81,43 @@ def test_release_rejects_stale_packages(distributions: Path) -> None:
         verify_distributions(distributions)
 
 
-def test_release_rejects_runtime_version_mismatch(distributions: Path) -> None:
+@pytest.mark.parametrize(
+    ("name", "replacement", "error"),
+    [
+        ("forgemcp/__init__.py", b'__version__ = "99.0.0"\n', "Runtime version"),
+        ("forgemcp/skills/forgemcp-debug-hang/SKILL.md", b"outdated", "differs from source"),
+        ("forgemcp/skills/forgemcp-debug-hang/agents/openai.yaml", None, "openai.yaml"),
+    ],
+)
+def test_release_rejects_invalid_wheel(
+    distributions: Path,
+    name: str,
+    replacement: bytes | None,
+    error: str,
+) -> None:
+    """Reject version drift and missing or stale skill files in wheels."""
     with zipfile.ZipFile(distributions / "package.whl") as wheel:
-        files = {name: wheel.read(name) for name in wheel.namelist()}
-    files["forgemcp/__init__.py"] = b'__version__ = "99.0.0"\n'
+        files = {path: wheel.read(path) for path in wheel.namelist()}
+    if replacement is None:
+        del files[name]
+    else:
+        files[name] = replacement
     with zipfile.ZipFile(distributions / "package.whl", "w") as wheel:
-        for name, content in files.items():
-            wheel.writestr(name, content)
-    with pytest.raises(ValueError, match="Runtime version"):
+        for path, content in files.items():
+            wheel.writestr(path, content)
+    with pytest.raises(ValueError, match=error):
         verify_distributions(distributions)
 
 
-def test_release_rejects_source_without_lockfile(distributions: Path) -> None:
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "frontend/package-lock.json",
+        "src/forgemcp/skills/forgemcp-explore-cpp/SKILL.md",
+    ],
+)
+def test_release_rejects_missing_source_file(distributions: Path, missing: str) -> None:
+    """Require the frontend lockfile and bundled skills when rebuilding from source."""
     with tarfile.open(distributions / "package.tar.gz") as source:
         files = {}
         for member in source.getmembers():
@@ -93,11 +125,11 @@ def test_release_rejects_source_without_lockfile(distributions: Path) -> None:
             assert extracted is not None
             with extracted:
                 files[member.name] = extracted.read()
-    del files["package/frontend/package-lock.json"]
+    del files["package/" + missing]
     with tarfile.open(distributions / "package.tar.gz", "w:gz") as source:
         for name, content in files.items():
             member = tarfile.TarInfo(name)
             member.size = len(content)
             source.addfile(member, io.BytesIO(content))
-    with pytest.raises(ValueError, match="package-lock.json"):
+    with pytest.raises(ValueError, match=missing):
         verify_distributions(distributions)

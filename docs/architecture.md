@@ -36,6 +36,7 @@ src/forgemcp/
   local_ipc/                    # same-user Windows pipes / Unix sockets and framing
   assets/*.html                 # generated single-file widgets
   icons/*                       # source icon files packaged with the server
+  skills/<name>/                # bundled SKILL.md and agents/openai.yaml
   <feature>/
     service.py                  # business logic, service class, MCP handlers
     errors.py                   # expected feature errors
@@ -78,7 +79,7 @@ interfaces and factories for hypothetical parsers or kit providers.
    directories as allowed working roots, then feature services with explicit dependencies.
 3. Create one `Apps` instance.
 4. Create one `Complete` completion collector.
-5. Construct `MCPServer(extensions=[apps], middleware=[history])`, composing its
+5. Construct `ForgeMCPServer(extensions=[apps, skills], middleware=[history])`, composing its
    instructions from the base text and every service class docstring.
 6. Call each service's single `register(mcp, apps, complete)` method.
 7. Mount the validated Apps tools and resources through their public bindings and
@@ -97,12 +98,26 @@ it does not start an administration Hub. The CLI creates a runtime and enables i
 admin bridge unless `--no-admin` is supplied. The internal Hub CLI branch runs
 before feature construction, so the Hub owns no workspace or toolchain services.
 
-Steps 3-7 are deliberately visible. MCP Python SDK 2.1 fixes extensions at server
+Steps 3-7 are deliberately visible. MCP Python SDK 2.4 fixes extensions at server
 construction and consumes their bindings at that point. The empty `Apps` extension is
 therefore supplied to the constructor for capability negotiation, then the bindings
 collected by service registration are mounted through the SDK's public APIs. This
 keeps one feature registration method without a generic plugin framework or private
 SDK access.
+
+The SDK's `Skills` extension loads the package-relative `skills/` directory
+once per runtime. The 15 workflows share the same catalog across stdio and
+the in-process client. The SDK parses frontmatter, builds manifests with byte
+sizes and SHA-256 digests, and handles `skills/list`, `skills/get`,
+`resources/directory/read` and file reads under `skill://<name>/`. The catalog
+never scans the project or storage root. Only files intended for clients belong
+in a packaged skill directory. Evaluation reports stay outside the package.
+Hosts handle discovery and activation. The base instructions also describe
+the standard resource path for clients without a Skills catalog. Agents can
+choose among the `skill://<name>/SKILL.md` descriptions from `resources/list`
+and use `resources/read` with the selected URI. The instructions omit skill
+names and bodies. The server does not enforce this choice. Skill and resource
+requests are separate from `tools/call` and do not appear in the admin tool history.
 
 A service may depend on another service, but receives it in `__init__`. It never
 creates that dependency itself. This keeps tests local and makes application state

@@ -12,6 +12,40 @@ import tomllib
 import zipfile
 
 
+def verify_skill_files(
+    skills: Path,
+    archive: zipfile.ZipFile | tarfile.TarFile,
+    prefix: str,
+) -> None:
+    """Check that the archive contains exactly the bundled skill files and bytes."""
+    expected = {
+        prefix + path.relative_to(skills).as_posix(): path
+        for path in skills.rglob("*")
+        if path.is_file()
+    }
+    if not any(name.endswith("/SKILL.md") for name in expected):
+        raise ValueError("The source tree has no bundled skills.")
+    if isinstance(archive, zipfile.ZipFile):
+        names = archive.namelist()
+    else:
+        names = [member.name for member in archive.getmembers() if member.isfile()]
+    actual = {
+        name for name in names if name.startswith(prefix) and not name.endswith("/")
+    }
+    if differences := expected.keys() ^ actual:
+        raise ValueError(f"Missing or unexpected skill files: {sorted(differences)}.")
+    for name, path in expected.items():
+        if isinstance(archive, zipfile.ZipFile):
+            member = archive.open(name)
+        else:
+            member = archive.extractfile(name)
+        if member is None:
+            raise ValueError(f"Unreadable skill file: {name}.")
+        with member:
+            if member.read() != path.read_bytes():
+                raise ValueError(f"Packaged skill file differs from source: {name}.")
+
+
 def verify_distributions(directory: Path, tag: str | None = None) -> list[Path]:
     """Reject incomplete distributions or mismatched package, source, and tag versions."""
     root = Path(__file__).resolve().parents[1]
@@ -25,6 +59,7 @@ def verify_distributions(directory: Path, tag: str | None = None) -> list[Path]:
     if len(wheels) != 1 or len(sources) != 1:
         raise ValueError("Expected exactly one wheel and one source distribution.")
 
+    skills = root / "src" / "forgemcp" / "skills"
     with zipfile.ZipFile(wheels[0]) as wheel:
         names = set(wheel.namelist())
         metadata_paths = [
@@ -67,6 +102,7 @@ def verify_distributions(directory: Path, tag: str | None = None) -> list[Path]:
                         raise ValueError(f"Missing or empty packaged asset: {asset}.")
         if not any(name.endswith("/licenses/LICENSE") for name in names):
             raise ValueError("Wheel is missing its license file.")
+        verify_skill_files(skills, wheel, "forgemcp/skills/")
 
     with tarfile.open(sources[0]) as source:
         members = source.getnames()
@@ -97,6 +133,7 @@ def verify_distributions(directory: Path, tag: str | None = None) -> list[Path]:
         )
         if missing := required - names:
             raise ValueError(f"Source distribution is missing: {sorted(missing)}.")
+        verify_skill_files(skills, source, prefix + "src/forgemcp/skills/")
         if any(
             "node_modules" in name.split("/") or "__pycache__" in name.split("/")
             for name in names
@@ -128,7 +165,7 @@ def main() -> None:
             "".join(lines),
             encoding="utf-8",
         )
-    print("Verified package versions, assets, license, and source build inputs.")
+    print("Verified package versions, assets, skills, license, and source build inputs.")
 
 
 if __name__ == "__main__":

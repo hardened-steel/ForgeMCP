@@ -8,6 +8,8 @@ The debugger uses LLDB-DAP for native program control and dump inspection; Quali
 
 ## Current MCP surface
 
+- The server publishes [15 C/C++ skills](#bundled-skills) for hosts that support
+  the MCP Skills extension.
 - Workspace tools browse directory trees, find files, read UTF-8 text and file
   metadata, search literal text or regex, write/edit/move/delete files, and create
   directories. Each tool reports progress and has a packaged MCP App and icon.
@@ -75,7 +77,7 @@ the shared process service internally; its public MCP surface is read-only.
 - Node.js `^20.19.0` or `>=22.12.0` for source builds, clean editable installs,
   and widget development; it is not required to install or run the release wheel
 
-The server is built against MCP Python SDK `2.1.1`.
+The server uses MCP Python SDK `2.4.0` with the `cli` and `skills` extras.
 
 ## Install a release
 
@@ -239,6 +241,34 @@ To require agents to use ForgeMCP for supported operations, append the
 project's `AGENTS.md` (Codex) or `CLAUDE.md` (Claude Code). The same block works
 for both clients and requires evidence of an unsupported operation, tool failure,
 or unavailability before using alternatives. Preserve existing project instructions.
+
+## Bundled skills
+
+The wheel includes 15 English workflows for C++ navigation, project setup,
+builds, tests, code changes, impact assessment and LLDB debugging. The
+[catalog](skills/CATALOG.md) lists example requests and expected outcomes.
+The server loads these instructions from its installed package at startup.
+Files in the connected C++ project cannot add or override a bundled skill.
+
+Hosts that support [Skills over MCP](https://py.sdk.modelcontextprotocol.io/advanced/skills/)
+can discover the catalog with `skills/list`, look up an entry with `skills/get`
+and read its files on demand. For example, the navigation workflow is available
+at `skill://forgemcp-explore-cpp/SKILL.md`. The host decides whether to present
+the catalog to the model and load a matching skill automatically. Connecting
+the server does not install skills into the client's local directories.
+
+For clients with ordinary MCP resource support, the server instructions
+ask the agent to list the resources, select a matching `skill://<name>/SKILL.md`
+by description and read it before using tools. This worked for navigation and
+impact assessment in [Codex CLI 0.179.0-alpha.5.1](skills/evaluations/CODEX_INSTRUCTIONS.md)
+without a local copy. The [earlier check](skills/evaluations/CODEX_NATIVE.md)
+found no automatic `skills/list` requests. Resource access depends on the
+client and the agent's choice. Restart the server and open a fresh session
+after updating.
+
+If a client requires local files, copy the 15 `forgemcp-*` directories from
+[the package](src/forgemcp/skills/) into your C++ project's `.agents/skills/`.
+Keep the MCP server connected as `forgemcp`.
 
 ## Workspace files and storage
 
