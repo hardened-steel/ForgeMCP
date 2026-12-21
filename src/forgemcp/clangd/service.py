@@ -319,7 +319,9 @@ class ClangdService(ResultProvider[WorkspaceContext]):
         validate_timeout(timeout)
         try:
             async with asyncio.timeout(timeout):
-                async with self.lock:
+                # Enter before taking the analysis lock. A Workspace mutation may
+                # otherwise hold CMake while its other provider waits for analysis.
+                async with self.workspace.read_operation(), self.lock:
                     self.check_ready()
                     yield
         except TimeoutError as error:
@@ -750,6 +752,8 @@ class ClangdService(ResultProvider[WorkspaceContext]):
         end_line: int | None,
     ) -> WorkspaceContext | None:
         """Capture and lock the file whose read result will receive analysis."""
+        if Path(path.relative).suffix.lower() not in self.SOURCE_EXTENSIONS:
+            return None
         context = await self.begin_workspace(path)
         return (
             replace(context, start_line=start_line, end_line=end_line)

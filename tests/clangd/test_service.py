@@ -841,6 +841,60 @@ async def test_cmake_input_invalidation_closes_only_affected_clangd_session(setu
 
 
 @pytest.mark.anyio
+async def test_plain_read_bypasses_analysis_and_build_locks(setup):
+    """Read Markdown immediately while both source consumers are busy."""
+    async with Client(setup.server) as client, asyncio.timeout(5):
+        async with setup.service.lock, setup.cmake.operation_lock:
+            response = await client.call_tool("workspace_read_file", {"path": "README.md"})
+            assert not response.is_error
+            assert "ForgeMCP" in response.structured_content["text"]
+            assert "clangd" not in response.structured_content["resources"]
+        assert all(not opened_documents(peer) for peer in setup.peers)
+
+
+@pytest.mark.anyio
+async def test_queued_analysis_and_workspace_mutation_do_not_deadlock(setup):
+    """Queue diagnostics behind hover before a mutation can claim the CMake lock."""
+    peer = setup.peers[0]
+    peer.ignore.add("textDocument/hover")
+    async with Client(setup.server) as client, asyncio.timeout(5), asyncio.TaskGroup() as group:
+        hover = group.create_task(
+            client.call_tool(
+                "clangd_hover",
+                {
+                    "path": "src/math.cpp",
+                    "configurations": ["debug"],
+                    "position": {"line": 1, "character": 0},
+                },
+            ),
+        )
+        await wait_for_method(peer, "textDocument/hover")
+        request = next(item for item in peer.sent if item.method == "textDocument/hover")
+        diagnostics = group.create_task(
+            client.call_tool(
+                "clangd_diagnostics",
+                {"path": "src/math.cpp", "configurations": ["release"]},
+            ),
+        )
+        while len(setup.workspace.readers) < 2:
+            await asyncio.sleep(0)
+        change = group.create_task(client.call_tool("workspace_mkdir", {"path": "queued"}))
+        while not setup.workspace.operation_lock.locked():
+            await asyncio.sleep(0)
+        assert not setup.cmake.operation_lock.locked()
+        assert not (setup.workspace.root / "queued").exists()
+        await peer.incoming.put(
+            LspResponse(request.id, {"contents": {"kind": "markdown", "value": "add"}}),
+        )
+        for result in await asyncio.gather(hover, diagnostics, change):
+            assert not result.is_error, result.content
+    assert (setup.workspace.root / "queued").is_dir()
+    assert not setup.workspace.readers
+    assert not setup.service.lock.locked()
+    assert not setup.cmake.operation_lock.locked()
+
+
+@pytest.mark.anyio
 async def test_cmake_publication_does_not_wait_for_subscriber_analysis_lock(setup):
     """Queue invalidation while clangd holds its lock without reversing the lock order."""
     async with setup.service.lock:

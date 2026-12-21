@@ -307,6 +307,12 @@ each feature module manages its own directories and cleanup. The
 process service permits working directories inside either configured root. This is
 a working-directory check, not an operating-system sandbox.
 
+Within one server, Workspace and Git reads can run together. A queued mutation
+waits for active readers and runs before later readers. Reading a saved result
+resource remains possible during a mutation. C/C++ file reads also wait for
+clangd analysis and confirmed CMake contexts. Other file reads skip analysis.
+These rules do not coordinate external editors or other server instances.
+
 | Tool | Operation |
 | --- | --- |
 | `workspace_list(path="project/", depth=1, include_hidden=false)` | Directory tree; `depth=null` expands the whole tree; a file path is an error |
@@ -683,7 +689,9 @@ resulting HEAD, unfinished operation, conflicts, and `process_ids`. Inspect stat
 after interruption before deciding whether to retry. A secondary synchronization
 failure is reported separately from a successfully completed Git operation.
 
-Mutations share Workspace serialization and coordinate with CMake and clangd.
+Git inspection, including `git_stash(action="list")`, shares read access with
+Workspace. All other stash actions and Git mutations take exclusive Workspace
+access and coordinate with CMake and clangd.
 CMake alone determines compilation-context eligibility and notifies clangd through
 its existing subscription. Source notifications combine Git dirty paths and
 committed tree changes; unknown changes use conservative invalidation. No external
@@ -718,6 +726,10 @@ Windows, a separate toolset for every Visual Studio instance reported by the sta
 Installer `vswhere.exe`. Each VS toolset uses its own `VsDevCmd.bat` environment.
 Toolsets can be incomplete or empty. ForgeMCP does not select a current or preferred
 toolset; consumers must supply an explicit ID.
+
+`toolset_get` and the toolset details resource share a limit of four concurrent
+version probes per server. Results retain toolset order regardless of which probe
+finishes first.
 
 Add separate user toolsets with repeated `--toolset NAME TOOL=PATH ...` options:
 

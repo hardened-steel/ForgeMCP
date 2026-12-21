@@ -100,6 +100,7 @@ class ToolchainService:
     ICON = IconFile("icons/toolchain.svg")
     LIST_URI = "forgemcp://toolsets"
     DETAILS_URI = "forgemcp://toolsets/{toolset_id}"
+    MAX_VERSION_PROBES = 4
 
     def __init__(
         self,
@@ -115,6 +116,7 @@ class ToolchainService:
         self.toolsets: tuple[Toolset, ...] = ()
         self.initialized = False
         self.discovery_lock = asyncio.Lock()
+        self.version_slots = asyncio.Semaphore(self.MAX_VERSION_PROBES)
 
     async def initialize(self) -> None:
         """Discover once and publish the complete collection atomically."""
@@ -169,7 +171,8 @@ class ToolchainService:
             warning = None
             if "version" in tool.methods:
                 try:
-                    version = await tool.methods["version"]()
+                    async with self.version_slots:
+                        version = await tool.methods["version"]()
                 except (ToolCommandError, ToolParserError) as error:
                     explanation = (
                         "the version output was not recognized"
@@ -191,6 +194,23 @@ class ToolchainService:
                 ),
                 warning,
             )
+
+        async def read_tools(
+            toolset: Toolset,
+            ctx: Context | None = None,
+        ) -> list[tuple[ToolDetails, str | None]]:
+            """Report probes as they finish and return results in toolset order."""
+            total = len(toolset.tools)
+            if ctx is not None:
+                report = progress(ctx, interval=self.progress_interval)
+                await report(0, total=total, message="Reading tool versions")
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(read_tool(tool)) for tool in toolset.tools]
+                if ctx is not None:
+                    for count, completed in enumerate(asyncio.as_completed(tasks), start=1):
+                        detail, _ = await completed
+                        await report(count, total=total, message=f"Read {detail.name}")
+            return [task.result() for task in tasks]
 
         @apps.tool(resource_uri=self.WIDGET.uri, icons=[icon], annotations=annotations)
         async def toolsets_list(
@@ -216,25 +236,13 @@ class ToolchainService:
             ctx: Context,
         ) -> Annotated[CallToolResult, ToolsetDetails]:
             """Read tool paths and kinds, querying available versions for this request."""
-            report_progress = progress(ctx, interval=self.progress_interval)
             try:
                 toolset = self.get_toolset(toolset_id)
             except ToolsetNotFoundError as error:
                 raise ToolError(str(error)) from error
-            total = len(toolset.tools)
-            await report_progress(0, total=total, message="Reading tool versions")
-            details = []
-            warnings = []
-            for index, tool in enumerate(toolset.tools, start=1):
-                detail, warning = await read_tool(tool)
-                details.append(detail)
-                if warning is not None:
-                    warnings.append(warning)
-                await report_progress(
-                    index,
-                    total=total,
-                    message=f"Read {tool.name}",
-                )
+            answers = await read_tools(toolset, ctx)
+            details = [detail for detail, _ in answers]
+            warnings = [warning for _, warning in answers if warning is not None]
             result = ToolsetDetails(id=toolset.id, name=toolset.name, tools=details)
             return tool_result(result, "\n".join([render_text(result), *warnings]))
 
@@ -258,8 +266,7 @@ class ToolchainService:
             except ToolsetNotFoundError as error:
                 raise ResourceNotFoundError(str(error)) from error
             table = markdown.Table(["Tool", "Kind", "Absolute path", "Version"])
-            for tool in toolset.tools:
-                detail, warning = await read_tool(tool)
+            for detail, warning in await read_tools(toolset):
                 table.add(
                     [
                         detail.name,

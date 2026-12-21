@@ -196,7 +196,7 @@ class ServerRuntime:
         return {
             "settings": self.settings,
             "workspace": {
-                "busy": self.workspace.operation_lock.locked(),
+                "busy": self.workspace.operation_lock.locked() or bool(self.workspace.readers),
                 "result_resources": len(self.workspace.result_resources),
             },
             "processes": {

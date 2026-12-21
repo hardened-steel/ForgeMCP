@@ -128,11 +128,12 @@ creates that dependency itself. This keeps tests local and makes application sta
 ownership visible in `server.py`.
 
 The lifetime lock coordinates service initialization and final shutdown only.
-It does not serialize tool execution. Workspace keeps its existing reentrant
-operation lock, and clangd coordinates its analysis and Workspace provider hooks
-through its own lock. CMake's operation lock serializes configure/build operations
-and the Workspace provider's before-to-after/error interval; its publication lock
-protects subscription snapshots. There is no global command queue or cross-instance
+Workspace and Git share a reader/writer protocol. Explicit clangd analysis takes
+Workspace read access before the clangd lock, within the analysis deadline.
+This keeps a mutation's parallel before hooks from acquiring CMake while a queued
+analysis holds clangd and waits for CMake. CMake's operation lock serializes
+configure/build commands and the source-change interval. Publication enqueues
+snapshots without waiting for clangd. There is no global command queue or cross-instance
 coordination of a shared source/build directory.
 
 ## Feature service contract
@@ -362,16 +363,21 @@ character comparison; unpaired added/removed lines are wholly changed. Starts ar
 one-based; a zero count denotes the next insertion position. Identical text produces
 empty changes/hunks. Failed operations publish no diff resource.
 
-Published resources remain immutable in memory until shutdown; reads never rerun
-providers. Unknown IDs/names raise ResourceNotFoundError. No resources are created
+Workspace stages saved resources privately until the provider hooks finish and
+publishes only validated links. Published resources remain immutable in memory
+until shutdown. Reads never rerun providers. Unknown IDs/names raise
+ResourceNotFoundError. No resources are created
 when no provider contributes. Persistent result storage remains deferred.
 
-Workspace serializes its MCP tool handlers, dynamic resource handlers, and path
-completion handler with one lock. The lock remains held while a handler waits for
-providers. A resource handler may call a tool handler in the same task without
-deadlocking; requests from other tasks still wait. File-info, list, find, and
-search resource handlers delegate to the corresponding tool handlers; file/raw
-mirrors directly read their managed files.
+Workspace list, find, info, read and search tools share access with file-backed
+resources, path completions and Git inspection. Readers briefly take the FIFO
+operation lock to register their task. A writer holds that lock while waiting for
+existing readers to leave, so new readers cannot overtake it. Access covers the
+entire invocation through provider completion or cleanup. Reader removal needs
+no await, including on cancellation. Resource handlers can delegate to tools
+in the same task even when a writer is waiting. Upgrading a read to a write
+is forbidden. Immutable JSON and Markdown result reads and their ID and name
+completions access only retained data and bypass the queue.
 
 Clangd registers a typed result provider alongside diff. The former extension
 contract and Workspace revision counter have been removed. Resource descriptors
@@ -681,6 +687,9 @@ check exit status before returning a parsed version string. `cl`, `link`, and
 `cppvsdbg` currently have empty method dictionaries. LLDB-DAP additionally exposes
 its typed connection context manager, preserving the existing ToolSpec containers.
 
+Tool and resource detail requests share four concurrent version probe slots per
+service. Each request owns its probe tasks and joins them on cancellation.
+Progress counts completions. Results and warnings follow toolset order.
 Only MCP detail handlers call `methods["version"]()` when available. Versions are not
 cached: each details request obtains fresh values; unsupported, failed, or unrecognized
 versions appear as null in structured output. Pydantic response models omit toolset
@@ -795,8 +804,10 @@ operations; the next file analysis opens a fresh document against the current sa
 headers. Moves notify sessions without producing diagnostic/highlighting result
 resources.
 
-After read/write/edit, managed C/C++ files are analyzed across available
-configurations. Diagnostics and semantic highlighting are separately grouped and
+Reads outside the supported source extensions skip the clangd provider before
+acquiring the analysis lock or waiting for CMake. Mutations still notify clangd
+regardless of extension. After read/write/edit, managed C/C++ files are analyzed
+across available configurations. Diagnostics and semantic highlighting are separately grouped and
 saved as `ClangdResource` in Workspace under the shared invocation ID. Later edits
 never change these resources. Partial reads still analyze the complete file, then
 retain only diagnostic ranges and semantic spans intersecting the lines actually
@@ -1106,6 +1117,10 @@ without parsing localized status prose or reading external metadata with Python.
 Ambiguous pseudoref/branch collisions fail explicitly. Unfinished operations remain
 owned by Git across requests and server restarts. Commands are never replayed.
 
+Git read tools and `git_stash(action="list")` hold shared Workspace access from
+repository validation through the last command. Process IDs and progress belong
+to the invocation. The last published status and revision snapshots win when
+reads overlap. Other stash actions and all mutations take exclusive access.
 The lock order for mutations is Workspace serialization, clangd's source-change
 interval, then CMake's source-change interval. CMake finishes and releases its lock
 before clangd reconciles approved contexts. `CMakeProvider` and Git share
@@ -1399,14 +1414,10 @@ See [releasing.md](releasing.md) for operator commands and account setup.
 
 The likely order is:
 
-1. Refactor Workspace result providers around before/after/error notifications and
-   sequential Workspace MCP entrypoints. Move tool-specific filesystem work into
-   the decorated handlers. CMake already owns its build-tree filesystem work;
-   process launches continue through ProcessService.
-2. finish migrating backend tests for Workspace providers and clangd lifecycle;
-3. formatting, static analysis, and sanitizer parsing;
-4. extend debugger coverage to additional qualified adapters and target formats;
-5. persistent process transcripts and configurable retention limits.
+1. Finish migrating backend tests for Workspace providers and clangd lifecycle.
+2. Formatting, static analysis, and sanitizer parsing.
+3. Extend debugger coverage to additional qualified adapters and target formats.
+4. Persistent process transcripts and configurable retention limits.
 
 This ordering is guidance, not a framework contract. Add the smallest end-to-end slice
 needed by the next user-visible workflow.
