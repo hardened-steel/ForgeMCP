@@ -65,6 +65,7 @@ elif sys.platform == "linux":
 
 
 logger = logging.getLogger(__name__)
+RESOURCE_SNAPSHOT = TypeAdapter(ResourceSnapshot)
 
 
 class ForgeMCPServer(MCPServer):
@@ -215,7 +216,7 @@ class ServerRuntime:
         )
         resources = {}
         if self.resources:
-            resources["resources"] = TypeAdapter(ResourceSnapshot).dump_python(
+            resources["resources"] = RESOURCE_SNAPSHOT.dump_python(
                 self.resources.snapshot(),
                 mode="json",
             )

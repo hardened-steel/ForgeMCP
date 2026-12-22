@@ -81,8 +81,8 @@ class SampleGroup:
         return Usage(
             at=time.monotonic(),
             basis="estimated_rss",
-            current_bytes=total,
-            peak_bytes=self.peak,
+            current_bytes=total if count else None,
+            peak_bytes=self.peak or None,
             cpu_seconds=None,
             read_bytes=None,
             write_bytes=None,

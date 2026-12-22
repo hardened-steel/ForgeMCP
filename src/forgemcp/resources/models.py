@@ -109,7 +109,17 @@ class AnalysisBudget:
 
 
 @dataclass(frozen=True)
-class WorkSnapshot:
+class SlotChange:
+    """Describe a jobserver transition relative to the start of this build."""
+
+    elapsed_seconds: float
+    target: int
+    issued: int
+    reason: Literal["start", "pressure", "critical", "waiting", "recovery", "returned"]
+
+
+@dataclass(frozen=True)
+class WorkSnapshot:  # pylint: disable=too-many-instance-attributes
     """Expose one bounded attempt identified by its ForgeMCP process ID."""
 
     kind: Work
@@ -119,6 +129,11 @@ class WorkSnapshot:
     remaining_reservation_bytes: int
     usage: Usage | None
     enforcement: Enforcement | None
+    key: str = ""
+    runner: Runner | None = None
+    requested_parallel: int | None = None
+    elapsed_seconds: float = 0
+    slot_changes: tuple[SlotChange, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -137,3 +152,4 @@ class ResourceSnapshot:  # pylint: disable=too-many-instance-attributes
     analysis: AnalysisBudget
     active: tuple[WorkSnapshot, ...]
     recent: tuple[WorkSnapshot, ...]
+    policy: ResourcePolicy

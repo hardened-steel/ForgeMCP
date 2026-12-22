@@ -20,6 +20,7 @@ from .models import (
     Request,
     ResourcePolicy,
     ResourceSnapshot,
+    SlotChange,
     Work,
     WorkPolicy,
     WorkSnapshot,
@@ -48,6 +49,9 @@ class Permit:  # pylint: disable=too-many-instance-attributes
     service: ResourceService
     work: WorkPolicy
     plan: ExecutionPlan
+    request: Request
+    started: float = 0
+    changes: deque[SlotChange] = field(default_factory=lambda: deque(maxlen=64))
     claimed: bool = False
     process_id: int | None = None
     group: ProcessGroup | None = None
@@ -69,11 +73,38 @@ class Permit:  # pylint: disable=too-many-instance-attributes
             used = self.usage.current_bytes or 0
         return max(0, self.work.base_bytes + self.work.worker_bytes * self.workers - used)
 
+    @property
+    def elapsed(self) -> float:
+        """Keep build timing on the same monotonic clock as resource sampling."""
+        return time.monotonic() - self.started
+
+    async def resize(self, target: int, pressure: Pressure) -> None:
+        """Retain actual slot transitions, including delayed returns between admin refreshes."""
+        assert self.pool is not None
+        before = self.pool.slots
+        after = await self.pool.resize(target)
+        if before == after:
+            return
+        if after.target == before.target:
+            reason = "returned"
+        elif after.target > before.target:
+            reason = "recovery"
+        elif pressure == "critical":
+            reason = "critical"
+        else:
+            reason = "pressure" if pressure == "constrained" else "waiting"
+        self.changes.append(SlotChange(self.elapsed, after.target, after.issued, reason))
+
     def snapshot(self) -> WorkSnapshot:
         """Export immutable metrics only, never borrowed handles or launch arguments."""
         assert self.process_id is not None
         return WorkSnapshot(
             kind=self.work.kind,
+            key=self.request.key,
+            runner=self.request.build.runner if self.request.build else None,
+            requested_parallel=self.request.parallel,
+            elapsed_seconds=self.elapsed,
+            slot_changes=tuple(self.changes),
             process_id=self.process_id,
             plan=self.plan,
             slots=self.pool.slots if self.pool else None,
@@ -148,7 +179,11 @@ class Permit:  # pylint: disable=too-many-instance-attributes
                             "native_failure",
                             "No process started. Check resource permissions and temp storage.",
                         ) from error
+                self.started = time.monotonic()
                 self.process_id = process_id
+                if self.pool:
+                    slots = self.pool.slots
+                    self.changes.append(SlotChange(0, slots.target, slots.issued, "start"))
                 try:
                     yield self.group
                 finally:
@@ -281,6 +316,7 @@ class ResourceService:  # pylint: disable=too-many-instance-attributes
             ),
             active=tuple(active),
             recent=tuple(self.recent),
+            policy=self.policy,
         )
 
     def tree_capacity(self, rule: WorkPolicy) -> int | None:
@@ -364,7 +400,10 @@ class ResourceService:  # pylint: disable=too-many-instance-attributes
             for c in self.capabilities
         )
         plan = execution_plan(request, self.policy, rule, workers, dynamic)
-        return Permit(self, rule, plan)
+        key = "".join(char for char in request.key[:120] if char.isprintable())
+        if len(request.key) > 120:
+            key += "\u2026"
+        return Permit(self, rule, plan, replace(request, key=key))
 
     @contextmanager
     def reserve(self, request: Request) -> Generator[Permit | Deferred]:
@@ -451,7 +490,7 @@ class ResourceService:  # pylint: disable=too-many-instance-attributes
                 target += 1
                 self.recover_at = now + self.policy.recovery_seconds
             try:
-                await item.pool.resize(target)
+                await item.resize(target, state.pressure)
             except (ResourceError, OSError):
                 self.recover_at = now + self.policy.recovery_seconds
 

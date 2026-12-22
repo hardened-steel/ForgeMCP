@@ -141,6 +141,17 @@ async def test_dynamic_tokens_and_recovery(cpp_acceptance_project):
                 service.recover_at = 0
                 await service.regulate()
                 assert permit.pool.slots == Slots(2, 2)
+                live = (await runtime.state_snapshot())["resources"]["active"][0]
+                assert live["key"] == "a" and live["runner"] == "ninja"
+                assert live["requested_parallel"] == 3
+                assert [change["reason"] for change in live["slot_changes"]] == [
+                    "start",
+                    "critical",
+                    "recovery",
+                ]
+        recent = (await runtime.state_snapshot())["resources"]["recent"][0]
+        assert recent["slot_changes"] == live["slot_changes"]
+        assert recent["elapsed_seconds"] >= live["elapsed_seconds"]
         assert not service.bookings
         assert environment["MAKEFLAGS"] not in repr(service.snapshot())
     finally:
@@ -208,6 +219,11 @@ async def test_process_owns_permit_and_admin_snapshot(cpp_acceptance_project, mo
         async with session:
             snapshot = (await runtime.state_snapshot())["resources"]
             assert snapshot["active"][0]["process_id"] == session.process_id
+            assert snapshot["active"][0]["key"] == "abc"
+            assert snapshot["active"][0]["slot_changes"] == []
+            assert snapshot["policy"]["reserve_bytes"] == policy.reserve_bytes
+            assert snapshot["policy"]["max_total_workers"] == policy.max_total_workers
+            assert snapshot["policy"]["max_clangd_sessions"] == policy.max_clangd_sessions
             assert "time.sleep" not in repr(snapshot)
             if mode == "observe":
                 assert isinstance(permit, Permit)
@@ -387,3 +403,54 @@ def test_effective_cpuset_ranges():
     assert matches_cpus("1-3,5", requested)
     assert not matches_cpus("1-2,5", requested)
     assert not matches_cpus("1-1000000000", requested)
+
+
+@pytest.mark.anyio
+async def test_resource_monitor_retains_bounded_changes_and_safe_keys(cpp_acceptance_project):
+    """Keep the latest changes across short builds and exclude private jobserver details."""
+    runtime = create_runtime(cpp_acceptance_project, resource_policy=default_policy("manage"))
+    service = runtime.resources
+    service.capabilities = await service.platform.probe()
+    service.host = budget().host
+    request = Request(kind="build", key="debug\n" + "x" * 150, parallel=4, build=runner())
+    env = {}
+    try:
+        with service.reserve(request) as permit:
+            assert isinstance(permit, Permit)
+            async with permit.launch(0, env):
+                for index in range(72):
+                    await permit.resize(2 if index % 2 else 1, "constrained")
+                await permit.resize(2, "normal")
+                live = (await runtime.state_snapshot())["resources"]["active"][0]
+                assert live["key"].startswith("debugx") and len(live["key"]) <= 121
+                assert len(live["slot_changes"]) == 64
+                assert live["slot_changes"][-1]["issued"] == 2
+                assert live["slot_changes"][-2]["target"] == 1
+                assert "MAKEFLAGS" not in repr(live) and env["MAKEFLAGS"] not in repr(live)
+        assert not service.snapshot().active
+        assert service.snapshot().recent[0].process_id == 0
+    finally:
+        await service.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX jobserver")
+async def test_monitor_distinguishes_shrink_target_from_issued_slots():
+    """Publish outstanding tokens and the later refund as separate transitions."""
+    service = ResourceService(default_policy("manage"), LinuxPlatform())
+    service.capabilities = await service.platform.probe()
+    service.host = budget().host
+    request = Request(kind="build", key="release", parallel=2, build=runner())
+    with service.reserve(request) as permit:
+        assert isinstance(permit, Permit)
+        async with permit.launch(1, {}):
+            assert isinstance(permit.pool, FifoPool)
+            os.read(permit.pool.fd, 1)
+            await permit.resize(1, "constrained")
+            os.write(permit.pool.fd, b"+")
+            await permit.resize(1, "normal")
+    assert [(e.target, e.issued, e.reason) for e in service.snapshot().recent[0].slot_changes] == [
+        (2, 2, "start"),
+        (1, 2, "pressure"),
+        (1, 1, "returned"),
+    ]

@@ -555,8 +555,10 @@ closing the sampler. There is no separate MCP tool or background build queue.
 
 The admin runtime snapshot includes `resources` when enabled. It reports host
 telemetry, control capabilities, remaining reservations, active work and up to
-32 completed attempts by ForgeMCP process ID. It omits endpoints, handles,
-environments, arguments and transcripts. Observing keeps command arguments and
+32 completed attempts by ForgeMCP process ID. It includes the operator policy,
+a bounded profile or configuration label, the requested parallel count and
+the verified runner when known. It omits endpoints, handles, environments,
+command arguments and transcripts. Observing keeps command arguments and
 eager clangd startup unchanged. Management uses the following rules.
 
 - `reserve` synchronously charges estimated tree growth and worker slots or
@@ -1312,6 +1314,17 @@ without filesystem scans, version probes, or synthetic MCP tool calls. Service
 state invalidations occur every two seconds while the instance is connected.
 An IPC failure fails outstanding Hub responses; already-started instance calls
 are not automatically repeated. Their eventual result remains in instance history.
+
+The **Monitors** resource view joins each work record to its OS PID by the
+ForgeMCP process ID. Each dynamic build retains the last 64 jobserver transitions
+on its permit, starting with its initial allocation. The sampler records changes
+in target or issued count, including pending reductions and later token returns.
+Elapsed times use the server monotonic clock. The final snapshot freezes the
+history before the permit is released. The browser draws a step chart and a
+numeric change log from these events, so the two-second refresh interval does
+not discard intermediate changes. Fixed and externally scheduled operations
+have no inferred worker history. Limit values are paired with per-control
+verification results, including partial enforcement and sampling-only fallback.
 
 ### HTTP and IPC surface
 

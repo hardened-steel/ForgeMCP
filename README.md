@@ -169,6 +169,8 @@ Each instance tab offers:
 - tool schemas, static resources, resource templates, and resource reading;
 - startup settings, process status, discovered toolsets, CMake configurations,
   and retained clangd sessions;
+- memory usage, effective limits and build parallelism under **Monitors** when
+  resource observation or management is enabled;
 - browser responses to SDK elicitation requests, including external-file read
   confirmation for commands initiated from the panel.
 
@@ -446,6 +448,19 @@ starts clangd on demand, keeps at most two sessions and closes idle sessions
 after five minutes or sooner under pressure. A query spanning four configurations
 runs in groups. If an explicit query cannot start, free memory or wait for a
 build to finish. A Workspace edit can still complete without optional diagnostics.
+
+In the admin panel, select the server and open **Monitors**. The resource
+monitor shows current and peak memory per build profile or clangd configuration,
+with the ForgeMCP process ID and OS PID. Expand a row to check verified limits
+and skipped controls. Windows Job commit, Linux cgroup memory and estimated RSS
+measure different things. A dash means no reading is available.
+
+The build chart tracks issued slots and the jobserver target over elapsed time.
+A lower target can take effect in stages while busy workers return slots.
+Issued slots describe permitted concurrency. Actual running jobs can be fewer.
+Fixed and unmanaged builds show their scheduling mode instead of a time series.
+**Recent operations** retains the last 32 completed operations in this instance,
+including up to 64 changes per dynamic build. History resets on server restart.
 
 To customize estimates, worker counts, timeouts or native limits, generate the
 complete operator policy from the installed package and edit the JSON file.
