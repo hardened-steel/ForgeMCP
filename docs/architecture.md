@@ -98,6 +98,11 @@ it does not start an administration Hub. The CLI creates a runtime and enables i
 admin bridge unless `--no-admin` is supplied. The internal Hub CLI branch runs
 before feature construction, so the Hub owns no workspace or toolchain services.
 
+The SDK server receives `log_level=None` so embedded servers leave logging to
+their host. The stdio CLI uses plain `LEVEL message` lines on stderr without
+terminal formatting. With administration enabled it also attaches a bounded
+`ServerLog` handler to the `forgemcp` logger before startup and removes it on exit.
+
 Steps 3-7 are deliberately visible. MCP Python SDK 2.4 fixes extensions at server
 construction and consumes their bindings at that point. The empty `Apps` extension is
 therefore supplied to the constructor for capability negotiation, then the bindings
@@ -1075,6 +1080,14 @@ compatibility path for retained JSON responses; current plain-text fallbacks do
 not carry enough data for recovery, and volatile linked resources remain unavailable
 after their owning server restarts.
 
+Widgets distinguish a failed Apps handshake from missing structured data.
+For linked results the bridge attempts each validated read even if the host
+omitted `serverResources`. On failure the Resources view identifies the provider
+and distinguishes link validation, MCP request errors, response shape, JSON
+decoding and provider validation. The bridge passes only locally written error
+descriptions and numeric MCP codes to the view. Host exception text and response
+payloads stay out of diagnostics. Other resources can still finish independently.
+
 Use the existing renderer for new results that fit these two forms. If a future
 feature needs a specialized view, reuse `widget.css` and the shared controls and
 formatters; add only its actual presentation needs. Do not copy a stylesheet into a
@@ -1322,6 +1335,11 @@ events rather than complete result copies. The browser uses an SSE stream and
 fetches snapshots on demand. Monitor state is sampled from retained service data,
 without filesystem scans, version probes, or synthetic MCP tool calls. Service
 state invalidations occur every two seconds while the instance is connected.
+The `state.logs` snapshot contains up to 500 INFO and higher ForgeMCP records in
+emission order. Each entry has a UTC timestamp, level, logger name and up to 1024
+message characters. The instance captures these fields before stderr transport,
+excluding SDK logs, tracebacks, record extras and subprocess transcripts.
+The Logs tab displays newest first and exports matching records in emission order.
 An IPC failure fails outstanding Hub responses; already-started instance calls
 are not automatically repeated. Their eventual result remains in instance history.
 

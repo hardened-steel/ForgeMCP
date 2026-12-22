@@ -66,6 +66,13 @@ including a fenced JSON block. This supports older JSON tool responses; current
 plain-text responses alone cannot restore the structured result. Linked result
 resources still disappear when the server restarts.
 
+If a widget reports a failed resource, open **Resources** to see which link
+failed and why. A failed `resources/read` shows the MCP code when available
+and whether the host advertised `serverResources`. To compare hosts, open
+the same invocation in the [local admin panel](#local-admin-panel) while the
+original server is running. A failed preview leaves a completed file change
+in place. Do not repeat the change to reload its preview.
+
 ForgeMCP can directly run an explicitly selected test executable inside the
 project or storage root; it does not expose shell commands or external executable
 paths over MCP. Feature services use
@@ -141,7 +148,9 @@ directory:
 In VS Code, the `ForgeMCP: server` launch configuration is the one-button path: it
 builds the wheel first and then starts the server for this repository.
 
-All MCP traffic uses stdout. Operational logs must go to stderr.
+All MCP traffic uses stdout. The CLI writes operational messages to stderr as
+plain lines such as `INFO Process 0 finished with return code 0`. Clients reading
+stderr in chunks may still split or combine lines.
 
 ## Local admin panel
 
@@ -171,6 +180,9 @@ Each instance tab offers:
   and retained clangd sessions;
 - memory usage, effective limits and build parallelism under **Monitors** when
   resource observation or management is enabled;
+- a **Logs** tab with the latest 500 ForgeMCP messages at INFO or higher,
+  including startup events. Filter by level, logger or message and use
+  **Download JSON** to save matching entries in chronological order;
 - browser responses to SDK elicitation requests, including external-file read
   confirmation for commands initiated from the panel.
 
@@ -198,7 +210,8 @@ automatically; read the instance history after reconnecting before repeating one
 History and linked widget result resources live only in the server's memory.
 Stopping that server loses its history; there is no database or disk archive.
 Process transcripts retain their existing in-memory lifecycle and are not copied
-into a separate admin log.
+into the Logs tab. Use `process_get` for command output. The live log is cleared
+when the server exits.
 
 Use these operator options when needed:
 

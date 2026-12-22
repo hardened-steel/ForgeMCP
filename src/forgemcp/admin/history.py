@@ -1,11 +1,13 @@
-"""Retain SDK tool calls and their progress for the instance administration view."""
+"""Retain SDK tool calls, progress and server logs for the instance administration view."""
 
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timezone
+import logging
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -24,6 +26,33 @@ bridge_request_id: ContextVar[str | int | None] = ContextVar(
     "forgemcp_admin_request_id",
     default=None,
 )
+
+
+class ServerLog(logging.Handler):
+    """Keep recent ForgeMCP lifecycle summaries without retaining raw logging records."""
+
+    LIMIT = 500
+
+    def __init__(self) -> None:
+        """Start a bounded journal for one CLI instance."""
+        super().__init__(level=logging.INFO)
+        self.entries: deque[dict[str, str]] = deque(maxlen=self.LIMIT)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Store only display fields, excluding exception details and record extras."""
+        self.entries.append(
+            {
+                "timestamp": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
+                "level": record.levelname,
+                "logger": record.name,
+                "message": record.getMessage()[:1024],
+            }
+        )
+
+    def snapshot(self) -> list[dict[str, str]]:
+        """Copy the current window in emission order under the handler lock."""
+        with self.lock:
+            return list(self.entries)
 
 
 class CallProgress(BaseModel):

@@ -230,7 +230,7 @@ function renderInstanceInfo() {
 function renderPageTabs() {
   pageTabs.replaceChildren();
   if (!state.instanceId) return;
-  for (const [key, label] of [["history", "Activity"], ["catalog", "Tools & resources"], ["monitors", "Monitors"], ["settings", "Settings"]]) {
+  for (const [key, label] of [["history", "Activity"], ["catalog", "Tools & resources"], ["monitors", "Monitors"], ["logs", "Logs"], ["settings", "Settings"]]) {
     const tab = button(label, () => {
       if (key === state.page) return;
       state.page = key;
@@ -290,8 +290,7 @@ async function refreshSelected() {
       api(instancePath("/elicitations", id)),
     ]);
     if (id !== state.instanceId || generation !== refreshGeneration || selection !== selectionGeneration) return;
-    const unchangedState = ["monitors", "settings"].includes(state.page)
-      && JSON.stringify(state.snapshot?.state) === JSON.stringify(snapshot.state);
+    const previousState = state.snapshot?.state;
     state.snapshot = snapshot;
     state.elicitations = collection(inquiries, "requests");
     renderInstanceInfo();
@@ -300,6 +299,8 @@ async function refreshSelected() {
       renderHistoryList();
       const latest = history().find((call) => call.id === state.callId);
       if (latest) { state.call = latest; renderCall(); }
+    } else if (state.page === "logs" && body.querySelector(".admin-logs")) {
+      if (JSON.stringify(previousState?.logs) !== JSON.stringify(snapshot.state?.logs)) renderLogEntries();
     } else if (state.page === "catalog" && body.querySelector(".admin-catalog")) {
       const submit = body.querySelector(".admin-command-form button[type='submit']");
       if (submit) {
@@ -309,7 +310,7 @@ async function refreshSelected() {
       }
       const enable = body.querySelector(".admin-command-disabled button");
       if (enable) enable.disabled = !snapshot.instance?.connected;
-    } else if (!["monitors", "settings"].includes(state.page) || !unchangedState) {
+    } else if (!["monitors", "settings"].includes(state.page) || JSON.stringify(previousState) !== JSON.stringify(snapshot.state)) {
       const scroll = body.scrollTop;
       const key = (summary) => summary.dataset.monitorKey ?? summary.textContent;
       const expanded = new Set([...body.querySelectorAll("details[open] > summary")].map(key));
@@ -349,6 +350,7 @@ function renderPage(expanded) {
   }
   if (state.page === "history") renderHistory();
   else if (state.page === "monitors") renderMonitors(expanded);
+  else if (state.page === "logs") renderLogs();
   else if (state.page === "catalog") renderCatalog();
   else renderSettings();
 }
@@ -582,7 +584,7 @@ function renderMonitors(expanded) {
   if (!Object.keys(supplied).length) section.append(element("p", "admin-muted", "No service state has been published."));
   const cards = element("div", "admin-cards");
   for (const [name, value] of Object.entries(supplied)) {
-    if (name === "settings" || name === "resources") continue;
+    if (name === "settings" || name === "resources" || name === "logs") continue;
     const card = element("section", "admin-card", null, [element("h3", "", name)]);
     card.append(stateFields(value));
     cards.append(card);
@@ -636,6 +638,62 @@ function recordsTable(records) {
   }
   table.append(rows);
   return element("div", "admin-table-scroll", null, [table]);
+}
+
+/** Keep the filter and download controls mounted during live updates. */
+function renderLogs() {
+  const search = element("input");
+  search.type = "search";
+  search.placeholder = "Filter by level, logger or message";
+  search.setAttribute("aria-label", "Filter server logs");
+  search.addEventListener("input", renderLogEntries);
+  const download = button("Download JSON", () => {
+    const data = new Blob([JSON.stringify(filteredLogs(), null, 2)], { type: "application/json" });
+    const link = element("a");
+    link.href = URL.createObjectURL(data);
+    link.download = `forgemcp-${state.instanceId}-logs.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  });
+  body.append(element("section", "admin-section admin-logs", null, [
+    element("div", "admin-page-heading", null, [
+      element("h2", "", "Server logs"),
+      element("p", "admin-muted", "Latest 500 entries for this instance, newest first. Downloads include matching entries in chronological order."),
+    ]),
+    element("div", "admin-log-controls", null, [search, element("span", "admin-muted"), download]),
+    element("div", "admin-log-entries"),
+  ]));
+  renderLogEntries();
+}
+
+/** Match only the selected server's operational messages. */
+function filteredLogs() {
+  const needle = body.querySelector(".admin-logs input").value.trim().toLocaleLowerCase();
+  return collection(state.snapshot.state, "logs").filter((entry) =>
+    `${entry.level} ${entry.logger} ${entry.message}`.toLocaleLowerCase().includes(needle));
+}
+
+/** Refresh log rows without interpreting messages as HTML. */
+function renderLogEntries() {
+  const entries = filteredLogs();
+  const total = collection(state.snapshot.state, "logs").length;
+  const list = body.querySelector(".admin-log-entries");
+  body.querySelector(".admin-log-controls span").textContent = `${entries.length} of ${total}`;
+  body.querySelector(".admin-log-controls button").disabled = !entries.length;
+  if (!entries.length) {
+    list.replaceChildren(element("p", "admin-empty", total ? "No matching entries." : "No log entries yet."));
+    return;
+  }
+  list.replaceChildren(...entries.reverse().map((entry) => {
+    const time = element("time", "admin-muted", timestamp(entry.timestamp));
+    time.dateTime = entry.timestamp;
+    time.title = entry.timestamp;
+    const level = element("strong", "admin-log-level", entry.level);
+    level.dataset.level = entry.level;
+    return element("div", "admin-log-row", null, [
+      time, level, element("span", "admin-muted", entry.logger), element("span", "", entry.message),
+    ]);
+  }));
 }
 
 /** Expose server settings as a read-only snapshot. */

@@ -28,7 +28,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from forgemcp import __version__
 from forgemcp import local_ipc
-from forgemcp.admin.history import MemoryHistory
+from forgemcp.admin.history import MemoryHistory, ServerLog
 from forgemcp.admin.instance import InstanceAgent
 from forgemcp.cmake.errors import CMakeError
 from forgemcp.cmake.models import CMakeConfigureResult
@@ -64,7 +64,7 @@ elif sys.platform == "linux":
     from forgemcp.resources.linux import LinuxPlatform
 
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("forgemcp.server")
 RESOURCE_SNAPSHOT = TypeAdapter(ResourceSnapshot)
 
 
@@ -126,6 +126,7 @@ class ServerRuntime:
     git: GitService | None = None
     debugger: DebuggerService | None = None
     resources: ResourceService | None = None
+    logs: ServerLog = field(default_factory=ServerLog, init=False)
     mcp: MCPServer = field(init=False)
     lifecycle_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     users: int = 0
@@ -223,6 +224,7 @@ class ServerRuntime:
         return {
             **resources,
             "settings": self.settings,
+            "logs": self.logs.snapshot(),
             "workspace": {
                 "busy": self.workspace.operation_lock.locked() or bool(self.workspace.readers),
                 "result_resources": len(self.workspace.result_resources),
@@ -498,6 +500,7 @@ def create_runtime(
     )
     mcp = ForgeMCPServer(
         name="forgemcp",
+        log_level=None,
         title="ForgeMCP",
         description="Structured C/C++ development tools for one local workspace.",
         instructions=instructions,
@@ -687,14 +690,25 @@ def main() -> None:
         )
     except (CMakeError, ToolchainError, WorkspaceError, ResourceError, ValueError) as error:
         parser.error(str(error))
-    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(message)s")
-    asyncio.run(
-        runtime.run_stdio(
-            admin=not arguments.no_admin,
-            ipc_name=arguments.admin_ipc,
-            admin_port=arguments.admin_port,
-        )
+    logging.basicConfig(
+        level=logging.INFO,
+        stream=sys.stderr,
+        format="%(levelname)s %(message)s",
     )
+    package_logger = logging.getLogger("forgemcp")
+    if not arguments.no_admin:
+        package_logger.addHandler(runtime.logs)
+    try:
+        asyncio.run(
+            runtime.run_stdio(
+                admin=not arguments.no_admin,
+                ipc_name=arguments.admin_ipc,
+                admin_port=arguments.admin_port,
+            )
+        )
+    finally:
+        package_logger.removeHandler(runtime.logs)
+        runtime.logs.close()
 
 
 async def run_hub(ipc_name: str, port: int) -> None:
