@@ -544,6 +544,63 @@ CMake error index, failed configure, or interrupted command cannot confirm old
 artifacts. Profile failures do not withdraw independent build trees. Analysis
 errors explain unconfirmed/outdated inputs and direct the user to `cmake_configure`.
 
+## Resource management
+
+Optional `ResourceService` lives in `src/forgemcp/resources/`. The composition
+root selects `WindowsPlatform`, `LinuxPlatform` or the portable sampler and
+injects one shared service into CMake and clangd. Off mode omits the service.
+The first lifespan user initializes its sampler before toolchain discovery.
+Shutdown stops admission, wakes waiters and drains process sessions before
+closing the sampler. There is no separate MCP tool or background build queue.
+
+The admin runtime snapshot includes `resources` when enabled. It reports host
+telemetry, control capabilities, remaining reservations, active work and up to
+32 completed attempts by ForgeMCP process ID. It omits endpoints, handles,
+environments, arguments and transcripts. Observing keeps command arguments and
+eager clangd startup unchanged. Management uses the following rules.
+
+- `reserve` synchronously charges estimated tree growth and worker slots or
+  returns `Deferred`. A stale sample blocks admission and growth. Headroom is
+  bounded by available physical RAM, Windows commit and enclosing Job limits,
+  or each visible cgroup ancestor's own remaining memory. Linux PSI and memory
+  events, and Windows low-memory notifications, can reduce the budget earlier.
+  Partial RSS observations leave the full estimate reserved. Native usage
+  reduces outstanding growth. Complete native peaks from the recent history
+  can increase the next per-worker estimate for that kind of work. The
+  configured cost is the floor. Partial observations and different accounting
+  bases are excluded. CPU capacity and activity are separate metrics.
+- `cmake/admission.py` reserves inside the existing configure/build mutation
+  lock. It releases that lock before waiting on a revision and reacquires it
+  before checking again. Each test invocation has its own reservation. The
+  separate resource wait budget precedes the process timeout. There is no
+  automatic retry of started commands.
+- For a plain build, the cached generator and make program must match a
+  registered tool before its version is probed. Only verified Ninja 1.13+
+  or GNU Make 4.4+ with compatible child settings get a private jobserver.
+  A Windows semaphore or Linux FIFO carries worker tokens in addition to
+  one implicit worker. A reduction stays charged until tokens return. Growth
+  uses the recovery interval, margin and original ceiling. Fixed plans pass
+  `--parallel N` to CMake or CTest. Presets and unverified tools use fixed
+  scheduling. An external jobserver requires explicit operator opt-in and
+  no caller count. Its tokens stay with the owner.
+- Tool specifications pass a single-use permit to `ProcessService.launch`.
+  Unused reservations unwind on scope exit. A process owns its native group,
+  worker pool and reservation through stream cleanup and final accounting.
+  Windows assigns a suspended child to an owned Job Object before resuming
+  its primary thread. Linux optionally creates a private leaf in an operator
+  delegated cgroup v2 subtree. An isolated Python launcher waits on an
+  inherited pipe until membership is verified, then replaces itself using
+  `exec`. Neither mechanism guarantees placement from process creation.
+  A policy requesting `require_from_creation` is rejected.
+- Windows supports tree and process commit limits, CPU cap, weight or range,
+  affinity, priority, process count, threshold notifications and an optional
+  root EcoQoS hint. Linux supports memory high/max, swap, OOM grouping, task
+  count, CPU quota, weight and cpuset, root niceness, I/O weight and device
+  limits, and optional idle memory reclaim. Controls depend on OS support,
+  parent restrictions and delegation. Required controls are checked before
+  target execution. Optional unavailable containment can fall back to sampled
+  process trees. Sampling alone cannot guarantee tree isolation or prevent OOM.
+
 ## External process execution
 
 `ProcessService` is the only module that calls `asyncio.create_subprocess_exec`.
@@ -781,8 +838,15 @@ documents or per-file version map between operations. Repeated requests require 
 fresh parse, and `didClose` does not release the process's whole index. Fresh file
 diagnostics do not imply that the global background index is fully up to date.
 
-`ClangdService` eagerly starts and retains one session per available context at
-initialization and when CMake publishes an available configuration. Its subscription
+With resource management off or observing, `ClangdService` eagerly starts and
+retains a session for each available context. In manage mode it maintains the
+complete catalog and opens sessions on demand. Queries run in bounded groups
+under one operation deadline. The analysis lock pins active sessions through
+document cleanup. Least recently used sessions yield space to later groups.
+A housekeeping task rechecks idle time and pressure under that lock and closes
+idle sessions or requests optional reclaim. A deferred explicit request names
+the configuration. Workspace providers can omit enrichment under pressure.
+The subscription
 applies CMake snapshots under the same lock used by analysis. Removed contexts close
 their sessions; a changed configuration or database fingerprint replaces only the
 affected session. Failed sessions can be recreated by the next operation.

@@ -11,6 +11,10 @@ class ClangdSessionError(ClangdError):
     """A language-server session could not be established or was lost."""
 
 
+class ClangdCapacityError(ClangdSessionError):
+    """A new session could not be admitted within the current resource budget."""
+
+
 class ClangdTimeoutError(ClangdError):
     """A request or version-specific diagnostic exceeded its deadline."""
 

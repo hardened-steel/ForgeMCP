@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 
 from pydantic import BaseModel, Field
 
+from forgemcp.resources.service import Permit
 from forgemcp.diagnostics import os_error_reason
 from forgemcp.process.errors import ProcessError
 from forgemcp.process.models import ProcessTimeout
@@ -101,6 +102,7 @@ class Test(Protocol):
         names: Sequence[str] | None = None,
         parallel: int | None = None,
         timeout: ProcessTimeout = ProcessTimeout(total=600),
+        permit: Permit | None = None,
         on_progress: Progress | None = None,
     ) -> TestResult:
         """Run selected tests and return the process reference and parsed JUnit outcomes."""
@@ -178,6 +180,7 @@ def create_spec(
         names: Sequence[str] | None = None,
         parallel: int | None = None,
         timeout: ProcessTimeout = ProcessTimeout(total=600),
+        permit: Permit | None = None,
         on_progress: Progress | None = None,
     ) -> TestResult:
         """Run CTest with exact-name filtering and parse its JUnit outcomes and progress."""
@@ -196,6 +199,9 @@ def create_spec(
         if names is not None:
             pattern = "^(" + "|".join(re.escape(name) for name in names) + ")$"
             arguments.extend(("--tests-regex", pattern))
+        parallel = (
+            permit.plan.initial_workers if permit and permit.plan.strategy == "fixed" else parallel
+        )
         if parallel is not None:
             arguments.extend(("--parallel", str(parallel)))
         buffers = {"stdout": "", "stderr": ""}
@@ -217,6 +223,7 @@ def create_spec(
                 env=environment,
                 inherit_environment=inherit_environment,
                 timeout=timeout,
+                **({"permit": permit} if permit else {}),
             ) as session:
                 await session.close_stdin()
                 async for chunk in session.output():
@@ -236,7 +243,7 @@ def create_spec(
         except (ProcessError, ToolParserError) as error:
             raise ToolCommandError(
                 str(error),
-                process_id=session.process_id if session is not None else None,
+                process_id=session.process_id if session is not None else error.process_id,
             ) from error
 
     methods: Methods = {"version": version, "test": test}

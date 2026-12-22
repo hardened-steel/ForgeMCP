@@ -24,7 +24,7 @@ from mcp.server.apps import Apps
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.types import CallToolResult, InputRequiredResult, Tool
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from forgemcp import __version__
 from forgemcp import local_ipc
@@ -45,6 +45,11 @@ from forgemcp.process.service import ProcessService
 from forgemcp.process.host import ProcessIdentity
 from forgemcp.process.errors import ProcessError
 from forgemcp.progress import validate_progress_interval
+from forgemcp.resources.errors import ResourceError
+from forgemcp.resources.models import ResourcePolicy, ResourceSnapshot
+from forgemcp.resources.policy import default_policy, validate
+from forgemcp.resources.portable import PortablePlatform
+from forgemcp.resources.service import ResourceService
 from forgemcp.toolchain.errors import ToolchainError
 from forgemcp.toolchain.loader import load_tools
 from forgemcp.toolchain.providers.user import parse_toolsets
@@ -52,6 +57,12 @@ from forgemcp.toolchain.service import ToolchainService
 from forgemcp.workspace.service import WorkspaceService
 from forgemcp.workspace.diff import DiffProvider
 from forgemcp.workspace.errors import WorkspaceError
+
+if sys.platform == "win32":
+    from forgemcp.resources.windows import WindowsPlatform
+elif sys.platform == "linux":
+    from forgemcp.resources.linux import LinuxPlatform
+
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +124,7 @@ class ServerRuntime:
     settings: dict[str, Any]
     git: GitService | None = None
     debugger: DebuggerService | None = None
+    resources: ResourceService | None = None
     mcp: MCPServer = field(init=False)
     lifecycle_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     users: int = 0
@@ -144,6 +156,8 @@ class ServerRuntime:
 
     async def close_services(self) -> None:
         """Finish startup cancellation before closing its subscribers and process owner."""
+        if self.resources:
+            self.resources.stop_admission()
         try:
             if self.startup_configure_task is not None:
                 self.startup_configure_task.cancel()
@@ -156,7 +170,11 @@ class ServerRuntime:
                 try:
                     await self.analysis.close()
                 finally:
-                    await self.processes.close()
+                    try:
+                        await self.processes.close()
+                    finally:
+                        if self.resources:
+                            await self.resources.close()
 
     @asynccontextmanager
     async def lifespan(self) -> AsyncGenerator[dict[str, object]]:
@@ -166,6 +184,8 @@ class ServerRuntime:
                 raise RuntimeError("This ForgeMCP runtime has already stopped.")
             if self.users == 0:
                 try:
+                    if self.resources:
+                        await self.resources.initialize()
                     await self.toolchains.initialize()
                     await self.analysis.initialize()
                     self.startup_configure_task = asyncio.create_task(self.builds.configure())
@@ -193,7 +213,14 @@ class ServerRuntime:
         running = sum(
             item["status"]["current_status"] == "running" for item in processes
         )
+        resources = {}
+        if self.resources:
+            resources["resources"] = TypeAdapter(ResourceSnapshot).dump_python(
+                self.resources.snapshot(),
+                mode="json",
+            )
         return {
+            **resources,
             "settings": self.settings,
             "workspace": {
                 "busy": self.workspace.operation_lock.locked() or bool(self.workspace.readers),
@@ -342,6 +369,8 @@ def create_runtime(
     cmake_profiles: list[list[str]] | None = None,
     cmake_toolset: str = "system",
     git_toolset: str = "system",
+    resource_policy: ResourcePolicy | None = None,
+    delegated_root: Path | None = None,
 ) -> ServerRuntime:
     """Compose independent services and their shared transport lifetime explicitly."""
     validate_progress_interval(progress_interval)
@@ -367,6 +396,19 @@ def create_runtime(
         toolsets or (),
         progress_interval=progress_interval,
     )
+    resources = None
+    if delegated_root and sys.platform != "linux":
+        raise ValueError("--resource-cgroup requires Linux cgroup v2 delegation.")
+    if resource_policy is not None and resource_policy.mode == "off":
+        validate(resource_policy)
+    if resource_policy is not None and resource_policy.mode != "off":
+        if sys.platform == "win32":
+            platform = WindowsPlatform()
+        elif sys.platform == "linux":
+            platform = LinuxPlatform(delegated_root=delegated_root)
+        else:
+            platform = PortablePlatform()
+        resources = ResourceService(resource_policy, platform)
     builds = CMakeService(
         toolchains,
         processes,
@@ -375,6 +417,7 @@ def create_runtime(
         storage_root=workspace.storage_root,
         protected_paths=workspace.protected_paths,
         default_toolset=cmake_toolset,
+        resources=resources,
         progress_interval=progress_interval,
     )
     workspace.register_provider("cmake", CMakeProvider(builds), tools=CMakeProvider.TOOLS)
@@ -382,6 +425,7 @@ def create_runtime(
         workspace,
         toolchains,
         builds,
+        resources=resources,
         progress_interval=progress_interval,
     )
     workspace.register_provider(
@@ -427,6 +471,7 @@ def create_runtime(
             "cmake_profiles": cmake_profiles or [],
             "toolset_definitions": toolsets or [],
         },
+        resources=resources,
         git=repository,
         debugger=debugger,
     )
@@ -485,6 +530,8 @@ def create_server(
     cmake_profiles: list[list[str]] | None = None,
     cmake_toolset: str = "system",
     git_toolset: str = "system",
+    resource_policy: ResourcePolicy | None = None,
+    delegated_root: Path | None = None,
 ) -> MCPServer:
     """Return the public SDK server for embedding, without starting an admin Hub."""
     return create_runtime(
@@ -495,12 +542,31 @@ def create_server(
         cmake_profiles=cmake_profiles,
         cmake_toolset=cmake_toolset,
         git_toolset=git_toolset,
+        resource_policy=resource_policy,
+        delegated_root=delegated_root,
     ).mcp
 
 
 def argument_parser() -> argparse.ArgumentParser:
     """Build the operator CLI, including repeated independent toolsets."""
     parser = argparse.ArgumentParser(description="ForgeMCP C/C++ development server")
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument(
+        "--resource-mode",
+        choices=("off", "observe", "manage"),
+        default="off",
+        help="Observe or manage a shared resource budget for CMake and clangd.",
+    )
+    policy.add_argument(
+        "--resource-policy",
+        type=Path,
+        help="Operator JSON file with a complete ResourcePolicy, including mode.",
+    )
+    parser.add_argument(
+        "--resource-cgroup",
+        type=Path,
+        help="Delegated Linux cgroup v2 directory for per-process-tree controls.",
+    )
     parser.add_argument(
         "--workspace",
         type=Path,
@@ -570,6 +636,22 @@ def argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def operator_policy(arguments: argparse.Namespace) -> ResourcePolicy:
+    """Load strict operator settings without echoing file contents or native paths."""
+    if arguments.resource_policy is None:
+        return default_policy(arguments.resource_mode)
+    try:
+        return TypeAdapter(ResourcePolicy).validate_json(
+            arguments.resource_policy.read_bytes(),
+            strict=True,
+            extra="forbid",
+        )
+    except (OSError, ValidationError) as error:
+        raise ValueError(
+            "Cannot load --resource-policy. Supply a readable JSON file matching ResourcePolicy."
+        ) from error
+
+
 def main() -> None:
     """Run stdio, an automatically owned Hub, or an explicit browser-open command."""
     parser = argument_parser()
@@ -599,8 +681,10 @@ def main() -> None:
             cmake_profiles=arguments.cmake_profile,
             git_toolset=arguments.git_toolset,
             cmake_toolset=arguments.cmake_toolset,
+            resource_policy=operator_policy(arguments),
+            delegated_root=arguments.resource_cgroup,
         )
-    except (CMakeError, ToolchainError, WorkspaceError, ValueError) as error:
+    except (CMakeError, ToolchainError, WorkspaceError, ResourceError, ValueError) as error:
         parser.error(str(error))
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(message)s")
     asyncio.run(

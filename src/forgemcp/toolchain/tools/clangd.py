@@ -11,6 +11,7 @@ from typing import Protocol, TypedDict
 
 from pydantic import JsonValue
 
+from forgemcp.resources.service import Permit
 from forgemcp.process.errors import ProcessError
 from forgemcp.process.models import ProcessEncoding, ProcessTimeout
 from forgemcp.process.service import ProcessService, ProcessSession
@@ -220,6 +221,8 @@ class Connect(Protocol):
         self,
         project: Path,
         compilation_database_directory: Path,
+        *,
+        permit: Permit | None = None,
     ) -> AbstractAsyncContextManager[Connection]:
         """Open a connection for the project and compilation database directory."""
         ...
@@ -275,29 +278,36 @@ def create_spec(
     async def connect(
         project: Path,
         compilation_database_directory: Path,
+        *,
+        permit: Permit | None = None,
     ) -> AsyncGenerator[Connection]:
         """Launch clangd against an existing compilation database and own its connection
         lifetime.
         """
         if not (compilation_database_directory / "compile_commands.json").is_file():
             raise ToolCommandError("clangd requires an existing compilation database.")
+        workers = permit.plan.initial_workers if permit and permit.plan.strategy == "clangd" else 2
         try:
             async with await processes.launch(
                 path,
                 (
                     f"--compile-commands-dir={compilation_database_directory}",
                     "--background-index",
-                    "-j=2",
+                    f"-j={workers}",
                 ),
                 cwd=project,
                 env=environment,
                 inherit_environment=inherit_environment,
                 encoding=ProcessEncoding(driver="latin_1", errors="strict"),
                 timeout=ProcessTimeout(),
+                **({"permit": permit} if permit else {}),
             ) as session:
                 yield Connection(session)
         except ProcessError as error:
-            raise ToolCommandError("Cannot run clangd.") from error
+            raise ToolCommandError(
+                f"Cannot run clangd. {error}",
+                process_id=error.process_id,
+            ) from error
 
     methods: Methods = {
         "version": version,

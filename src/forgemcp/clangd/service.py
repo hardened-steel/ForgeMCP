@@ -7,9 +7,10 @@ import hashlib
 import json
 import logging
 import os
+import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Literal, cast
 
@@ -26,6 +27,9 @@ from forgemcp.completion import Complete
 from forgemcp.diagnostics import available_values, display_value, os_error_reason
 from forgemcp.process.errors import ProcessError
 from forgemcp.progress import Progress, progress
+from forgemcp.resources.errors import ResourceError
+from forgemcp.resources.models import Deferred, Request
+from forgemcp.resources.service import ResourceService
 from forgemcp.text import tool_result
 from forgemcp.toolchain.errors import ToolchainError
 from forgemcp.toolchain.service import ToolchainService
@@ -43,6 +47,7 @@ from forgemcp.workspace.service import (
 )
 
 from .errors import (
+    ClangdCapacityError,
     ClangdError,
     ClangdProtocolError,
     ClangdSessionError,
@@ -90,6 +95,8 @@ class RunningSession:
     session: ClangdSession
     lifetime: AsyncExitStack
     fingerprint: str
+    last_used: float = field(default_factory=time.monotonic)
+    reclaim_requested: bool = False
 
 
 @dataclass(frozen=True)
@@ -174,12 +181,16 @@ class ClangdService(ResultProvider[WorkspaceContext]):
         cmake: CMakeService,
         *,
         progress_interval: float = 1.0,
+        resources: ResourceService | None = None,
     ) -> None:
         """Bind analysis dependencies and initialize session, subscription, and locking state."""
         self.workspace = workspace
         self.toolchains = toolchains
         self.cmake = cmake
         self.progress_interval = progress_interval
+        self.resources = resources
+        self.managed = resources is not None and resources.policy.mode == "manage"
+        self.housekeeper: asyncio.Task[None] | None = None
         self.sessions: dict[str, RunningSession] = {}
         self.lock = asyncio.Lock()
         self.closed = False
@@ -188,7 +199,7 @@ class ClangdService(ResultProvider[WorkspaceContext]):
         self.subscription_failure: ClangdError | None = None
 
     async def initialize(self) -> None:
-        """Subscribe to CMake and start every currently available clangd session."""
+        """Subscribe to CMake and select eager or budgeted session startup."""
         if self.closed:
             raise ClangdSessionError("The clangd service is closed.")
         if self.configuration_task is not None:
@@ -201,6 +212,8 @@ class ClangdService(ResultProvider[WorkspaceContext]):
             self.configuration_task = asyncio.create_task(
                 self.watch_configurations(updates),
             )
+            if self.managed:
+                self.housekeeper = asyncio.create_task(self.maintain_sessions())
         except BaseException:
             await updates.aclose()
             raise
@@ -249,6 +262,8 @@ class ClangdService(ResultProvider[WorkspaceContext]):
                     or running.session.failure is not None
                 ):
                     await self.close_session(context.id)
+                if self.managed:
+                    continue
                 async with asyncio.timeout(self.ANALYSIS_TIMEOUT):
                     await self.session(context, None, self.ANALYSIS_TIMEOUT)
             except (ClangdError, ToolchainError, ProcessError, WorkspaceError):
@@ -332,6 +347,40 @@ class ClangdService(ResultProvider[WorkspaceContext]):
         except WorkspaceError as error:
             raise ClangdError(str(error)) from error
 
+    async def trim_sessions(self, keep: int, pinned: set[str]) -> None:
+        """Drop least recently used sessions under the same lock as active requests."""
+        candidates = sorted(self.sessions, key=lambda key: self.sessions[key].last_used)
+        for key in candidates:
+            if len(self.sessions) <= keep:
+                break
+            if key not in pinned:
+                await self.close_session(key)
+
+    async def maintain_sessions(self) -> None:
+        """Recheck idle ages and pressure after any active document operation finishes."""
+        assert self.resources is not None
+        while not self.closed:
+            state = self.resources.snapshot()
+            try:
+                await self.resources.wait_for_change(
+                    state.revision,
+                    deadline=time.monotonic() + self.resources.policy.stale_seconds,
+                )
+            except ResourceError as error:
+                if error.reason != "deadline":
+                    return
+            async with self.lock:
+                budget = self.resources.snapshot().analysis
+                await self.trim_sessions(budget.keep_idle, set())
+                for key, running in tuple(self.sessions.items()):
+                    age = time.monotonic() - running.last_used
+                    if age >= budget.idle_seconds:
+                        await self.close_session(key)
+                    elif age >= budget.idle_seconds / 2 and not running.reclaim_requested:
+                        running.reclaim_requested = self.resources.request_idle_reclaim(
+                            running.session.connection.process_id
+                        )
+
     async def close_session(self, identifier: str) -> None:
         """Remove a session, shut it down, and release its owned connection lifetime."""
         running = self.sessions.pop(identifier, None)
@@ -354,6 +403,10 @@ class ClangdService(ResultProvider[WorkspaceContext]):
     async def close(self) -> None:
         """Stop configuration updates and close all sessions under the analysis lock."""
         self.closed = True
+        if self.housekeeper:
+            self.housekeeper.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.housekeeper
         if self.configuration_task is not None:
             self.configuration_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -401,9 +454,22 @@ class ClangdService(ResultProvider[WorkspaceContext]):
         lifetime = AsyncExitStack()
         session = None
         try:
-            connection = await lifetime.enter_async_context(
-                methods["connect"](self.workspace.root, database.parent),
-            )
+            request = Request(kind="clangd", key=context.id)
+            reservation = self.resources.reserve(request) if self.resources else nullcontext()
+            with reservation as decision:
+                if isinstance(decision, Deferred):
+                    raise ClangdCapacityError(
+                        f"Configuration {display_value(context.id)} clangd admission deferred "
+                        f"({decision.reason}). Free memory, wait for "
+                        "active builds to finish or select fewer configurations."
+                    )
+                connection = await lifetime.enter_async_context(
+                    methods["connect"](
+                        self.workspace.root,
+                        database.parent,
+                        **({"permit": decision} if decision else {}),
+                    ),
+                )
             session = ClangdSession(connection, self.workspace, context)
             await session.initialize(on_progress=on_progress, timeout=timeout)
         except BaseException:
@@ -463,8 +529,11 @@ class ClangdService(ResultProvider[WorkspaceContext]):
         session = None
         try:
             session = await self.session(context, on_progress, timeout)
-            return await operation(session)
-        except asyncio.CancelledError:
+            answer = await operation(session)
+            self.sessions[context.id].last_used = time.monotonic()
+            self.sessions[context.id].reclaim_requested = False
+            return answer
+        except (asyncio.CancelledError, ClangdCapacityError):
             await self.close_session(context.id)
             raise
         except (ClangdError, ToolchainError, ProcessError, WorkspaceError) as error:
@@ -490,6 +559,56 @@ class ClangdService(ResultProvider[WorkspaceContext]):
                 "clangd compatibility; changing source arguments may not resolve this failure."
             ) from error
 
+    async def prepare_wave(self, contexts: Sequence[CompilationContext]) -> int:
+        """Keep reusable sessions and free enough resident slots for the next group."""
+        if not self.managed or not self.resources:
+            return len(contexts)
+        state = self.resources.snapshot()
+        rule = self.resources.estimate("clangd")
+        cost = rule.base_bytes + rule.worker_bytes * rule.max_workers
+        available = min(
+            state.available_workers // rule.max_workers,
+            (state.headroom_bytes or 0) // max(1, cost),
+        )
+        pinned = set()
+        missing = 0
+        for context in contexts[:state.analysis.max_concurrent]:
+            if context.id not in self.sessions:
+                if missing >= available and pinned:
+                    break
+                missing += 1
+            pinned.add(context.id)
+        keep = state.analysis.max_resident - missing
+        if missing and not available:
+            keep = 0
+        await self.trim_sessions(keep, pinned)
+        return len(pinned)
+
+    async def run_contexts[T](
+        self,
+        contexts: Sequence[CompilationContext],
+        operation: Callable[[ClangdSession], Awaitable[T]],
+        on_progress: Progress | None,
+        timeout: float,
+    ) -> list[T]:
+        """Run bounded waves in input order without evicting any in-flight session."""
+        answers: list[T] = []
+        while contexts:
+            width = await self.prepare_wave(contexts)
+            wave, contexts = contexts[:width], contexts[width:]
+            results = await asyncio.gather(
+                *(
+                    self.run_context(context, operation, on_progress, timeout)
+                    for context in wave
+                ),
+                return_exceptions=True,
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
+                answers.append(result)
+        return answers
+
     async def collect[T: BaseModel](
         self,
         contexts: Sequence[CompilationContext],
@@ -499,17 +618,8 @@ class ClangdService(ResultProvider[WorkspaceContext]):
         timeout: float,
     ) -> list[T]:
         """Run contexts independently, wait for cleanup, then fail without partial output."""
-        results = await asyncio.gather(
-            *(
-                self.run_context(context, operation, on_progress, timeout)
-                for context in contexts
-            ),
-            return_exceptions=True,
-        )
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
-        return group_results(cast(list[T], results))
+        results = await self.run_contexts(contexts, operation, on_progress, timeout)
+        return group_results(results)
 
     async def file_operation[T: BaseModel](
         self,
@@ -931,6 +1041,8 @@ class ClangdService(ResultProvider[WorkspaceContext]):
                     "application/json",
                     ClangdResource(files=files).model_dump_json(),
                 )
+        except ClangdCapacityError:
+            return None
         except TimeoutError as error:
             await self.close_sessions()
             raise ClangdTimeoutError("Workspace analysis exceeded its timeout.") from error
@@ -1064,17 +1176,7 @@ class ClangdService(ResultProvider[WorkspaceContext]):
                     highlighting=[highlighting],
                 )
 
-            outcomes = await asyncio.gather(
-                *(
-                    self.run_context(context, run, None, self.ANALYSIS_TIMEOUT)
-                    for context in contexts
-                ),
-                return_exceptions=True,
-            )
-            for outcome in outcomes:
-                if isinstance(outcome, BaseException):
-                    raise outcome
-            answers = cast(list[FileAnalysis], outcomes)
+            answers = await self.run_contexts(contexts, run, None, self.ANALYSIS_TIMEOUT)
             files.append(
                 FileAnalysis(
                     path=path,

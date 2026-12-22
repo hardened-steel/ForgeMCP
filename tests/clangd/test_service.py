@@ -2,7 +2,9 @@
 
 import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
+from dataclasses import replace
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +25,10 @@ from forgemcp.cmake.workspace import CMakeProvider
 from forgemcp.cmake.service import CMakeService, CompilationContext
 from forgemcp.completion import Complete
 from forgemcp.process.service import ProcessService
+from forgemcp.resources.os_resources import HostSample
+from forgemcp.resources.policy import GIB, default_policy
+from forgemcp.resources.portable import PortablePlatform
+from forgemcp.resources.service import ResourceService
 from forgemcp.toolchain.spec import ToolKind, Toolset, ToolSpec
 from forgemcp.toolchain.service import ToolchainService
 from forgemcp.toolchain.tools.clangd import LspMessage, LspNotification, LspRequest, LspResponse
@@ -178,24 +184,8 @@ def lsp_span(start, end, *, start_character=0, end_character=3):
     }
 
 
-@pytest.fixture(name="setup")
-async def clangd_setup(cpp_acceptance_project) -> AsyncGenerator[SimpleNamespace]:
-    """Provide two compilation contexts and retained sessions backed by deterministic LSP peers."""
-    workspace = WorkspaceService(cpp_acceptance_project)
-    peers = []
-
-    @asynccontextmanager
-    async def connect(project, database) -> AsyncGenerator[LspPeer]:
-        """Validate the requested project and database and yield a tracked scripted peer."""
-        assert project == workspace.root
-        assert (database / "compile_commands.json").is_file()
-        peer = LspPeer(project)
-        peers.append(peer)
-        try:
-            yield peer
-        finally:
-            await peer.close()
-
+def analysis_project(workspace, connect):
+    """Prepare two usable compilation databases and one context without clangd."""
     toolchains = ToolchainService(SimpleNamespace())
     tool = ToolSpec(
         "clangd",
@@ -229,7 +219,42 @@ async def clangd_setup(cpp_acceptance_project) -> AsyncGenerator[SimpleNamespace
             build_directory=WorkspacePath(f"project/build/{name}"),
             compilation_database=WorkspacePath(f"project/build/{name}/compile_commands.json"),
         )
-    service = ClangdService(workspace, toolchains, cmake, progress_interval=0)
+    return cmake
+
+
+@pytest.fixture(name="setup")
+async def clangd_setup(cpp_acceptance_project, request) -> AsyncGenerator[SimpleNamespace]:
+    """Provide two compilation contexts and retained sessions backed by deterministic LSP peers."""
+    workspace = WorkspaceService(cpp_acceptance_project)
+    peers = []
+
+    @asynccontextmanager
+    async def connect(project, database, *, permit=None) -> AsyncGenerator[LspPeer]:
+        """Validate the requested project and database and yield a tracked scripted peer."""
+        assert project == workspace.root
+        assert (database / "compile_commands.json").is_file()
+        peer = LspPeer(project)
+        peers.append(peer)
+        scope = permit.launch(len(peers), {}) if permit else nullcontext()
+        async with scope:
+            try:
+                yield peer
+            finally:
+                await peer.close()
+
+    cmake = analysis_project(workspace, connect)
+    resources = None
+    if getattr(request, "param", None) == "manage":
+        policy = replace(default_policy("manage"), max_clangd_sessions=1)
+        resources = ResourceService(policy, PortablePlatform())
+        resources.host = HostSample(time.monotonic(), 32 * GIB, 24 * GIB, 8, 0, GIB, None)
+    service = ClangdService(
+        workspace,
+        cmake.toolchains,
+        cmake,
+        progress_interval=0,
+        resources=resources,
+    )
     workspace.register_provider("cmake", CMakeProvider(cmake), tools=CMakeProvider.TOOLS)
     workspace.register_provider("clangd", service, tools=service.PROVIDER_TOOLS)
     apps = Apps()
@@ -921,3 +946,55 @@ async def test_analysis_excludes_stale_context_before_subscriber_acquires_lock(s
         assert [context.id for context in await setup.service.configurations()] == ["release"]
         with pytest.raises(ClangdError, match="cmake_configure"):
             await setup.service.selection(["debug"])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("setup", ["manage"], indirect=True)
+async def test_lazy_analysis_waves_and_idle_pressure(setup):
+    """Preserve both configurations and close an idle LSP connection under pressure."""
+    service = setup.service
+    resources = service.resources
+    assert not setup.peers
+    assert set(service.contexts) == {"debug", "release"}
+    async with Client(setup.server) as client:
+        response = await client.call_tool(
+            "clangd_diagnostics",
+            {"path": "src/math.cpp"},
+        )
+    assert not response.is_error, response.content
+    assert len(setup.peers) == 2 and setup.peers[0].closed
+    assert len(service.sessions) == len(resources.bookings) == 1
+    async with service.lock:
+        resources.host = replace(resources.host, available_bytes=0)
+        resources.publish()
+        await asyncio.sleep(0)
+        assert not setup.peers[1].closed
+    async with asyncio.timeout(3):
+        while service.sessions or resources.bookings:
+            await asyncio.sleep(.01)
+    assert all(peer.closed for peer in setup.peers)
+    assert set(service.contexts) == {"debug", "release"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("setup", ["manage"], indirect=True)
+async def test_resource_denial_preserves_workspace_edit(setup):
+    """Report refusal explicitly for analysis and omit optional enrichment for saved files."""
+    service = setup.service
+    resources = service.resources
+    resources.host = replace(resources.host, available_bytes=0)
+    async with Client(setup.server) as client:
+        failed = await client.call_tool(
+            "clangd_diagnostics",
+            {"path": "src/math.cpp", "configurations": ["debug"]},
+        )
+        assert failed.is_error
+        text = failed.content[0].text
+        assert "debug" in text and "memory" in text and "Free memory" in text
+        saved = await client.call_tool(
+            "workspace_write_file",
+            {"path": "src/math.cpp", "text": "int saved;"},
+        )
+    assert not saved.is_error
+    assert (setup.workspace.root / "src/math.cpp").read_text() == "int saved;"
+    assert not service.lock.locked() and not setup.peers

@@ -1,6 +1,8 @@
 """Operator choices and CMake orchestration, without host tool discovery."""
 import asyncio
 from collections.abc import AsyncGenerator
+from dataclasses import replace
+import time
 import json
 import os
 from pathlib import Path
@@ -15,6 +17,11 @@ from forgemcp.cmake.build_tree import execution_path
 from forgemcp.cmake.errors import CMakeError
 from forgemcp.cmake.profiles import ProfileDefinition, parse_profiles
 from forgemcp.process.models import ProcessOutput
+from forgemcp.resources.models import Request
+from forgemcp.resources.os_resources import HostSample
+from forgemcp.resources.policy import GIB, default_policy
+from forgemcp.resources.portable import PortablePlatform
+from forgemcp.resources.service import ResourceService
 from forgemcp.toolchain.errors import ToolCommandError
 from forgemcp.toolchain.tools import cmake, ctest
 from forgemcp.workspace.path import WorkspacePath
@@ -866,3 +873,60 @@ async def test_explicit_configure_waits_for_active_startup_command(setup, runtim
         assert not (await manual).is_error
         await runtime.startup_configure_task
         assert setup.configure.await_count == 3
+
+
+@pytest.mark.anyio
+async def test_managed_admission_releases_mutation_lock_and_caps_operations(setup):
+    """Wait for a shared worker without holding CMake and preserve per-profile errors."""
+    policy = replace(default_policy("manage"), max_total_workers=1, wait_seconds=.2)
+    resources = ResourceService(policy, PortablePlatform())
+    resources.host = HostSample(time.monotonic(), 32 * GIB, 24 * GIB, 8, 0, GIB, None)
+    setup.service.resources = resources
+    setup.service.definitions = (
+        ProfileDefinition(
+            name="managed",
+            configure_presets=["native"],
+            build_presets=["native-build"],
+            test_presets=["native-test"],
+        ),
+    )
+    async with Client(server(setup.service)) as client:
+        with resources.reserve(Request(kind="clangd", key="busy")):
+            pending = asyncio.create_task(client.call_tool("cmake_configure", {}))
+            async with asyncio.timeout(2):
+                while not resources.trim_until:
+                    await asyncio.sleep(0)
+                assert not setup.service.operation_lock.locked()
+                setup.configure.assert_not_awaited()
+        configured = await pending
+        assert not configured.is_error
+        assert setup.configure.call_args.kwargs["permit"].plan.strategy == "single"
+        for name, operation in (("cmake_build", setup.build), ("cmake_test", setup.test)):
+            result = await client.call_tool(name, {"parallel": 6})
+            assert not result.is_error
+            plan = operation.call_args.kwargs["permit"].plan
+            assert plan.strategy == "fixed" and plan.initial_workers == 1
+        resources.host = replace(resources.host, available_bytes=0)
+        failed = await client.call_tool("cmake_build", {})
+    failure = failed.structured_content["result"][0]
+    assert failure["profile"] == "managed" and failure["process_id"] is None
+    assert "timed out" in failure["error"] and "No process started" in failure["error"]
+    setup.build.assert_awaited_once()
+    assert not resources.bookings
+
+
+@pytest.mark.anyio
+async def test_resource_deadline_includes_cmake_lock(setup):
+    """Stop contention at the admission deadline without releasing another owner's lock."""
+    policy = replace(default_policy("manage"), wait_seconds=.03)
+    resources = ResourceService(policy, PortablePlatform())
+    resources.host = HostSample(time.monotonic(), 32 * GIB, 24 * GIB, 8, 0, GIB, None)
+    setup.service.resources = resources
+    setup.service.definitions = (ProfileDefinition(name="blocked"),)
+    async with setup.service.operation_lock:
+        async with asyncio.timeout(2):
+            result = (await setup.service.configure())[0]
+        assert setup.service.operation_lock.locked()
+        assert "admission timed out" in result.error and "CMake operations" in result.error
+        assert result.process_id is None and not resources.bookings
+        setup.configure.assert_not_awaited()

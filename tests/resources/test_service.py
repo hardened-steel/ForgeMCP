@@ -1,0 +1,389 @@
+"""Exercise common admission, native control guarantees and process ownership."""
+
+import asyncio
+from dataclasses import replace
+import os
+import sys
+import time
+
+from pydantic import TypeAdapter
+import pytest
+
+from forgemcp.process.errors import ProcessStartError
+from forgemcp.resources.errors import ResourceError
+from forgemcp.resources.jobserver import FifoPool
+from forgemcp.resources.linux import LinuxPlatform, matches_cpus, room
+from forgemcp.resources.models import (
+    BuildRunner,
+    Deferred,
+    ExecutionPlan,
+    Request,
+    ResourcePolicy,
+    WorkSnapshot,
+)
+from forgemcp.resources.os_resources import (
+    HostSample,
+    LinuxLimits,
+    LinuxPressure,
+    Slots,
+    Stalls,
+    Usage,
+    WindowsLimits,
+    WindowsPressure,
+)
+from forgemcp.resources.policy import GIB, default_policy
+from forgemcp.resources.portable import PortablePlatform
+from forgemcp.resources.service import Permit, ResourceService
+from forgemcp.server import argument_parser, create_runtime, operator_policy
+
+
+def budget(**settings) -> ResourceService:
+    """Supply deterministic host headroom without a background sampling task."""
+    policy = replace(default_policy("manage"), **settings)
+    service = ResourceService(policy, PortablePlatform())
+    service.host = HostSample(time.monotonic(), 32 * GIB, 14 * GIB, 8, 0, GIB, None)
+    return service
+
+
+def runner(name="ninja", version=(1, 13), **options) -> BuildRunner:
+    """Describe a verified native tool without launching a version probe."""
+    return BuildRunner(
+        runner=name,
+        version=version,
+        jobserver_compatible=True,
+        conflict=None,
+        **options,
+    )
+
+
+def test_atomic_bookings_release_and_clamp():
+    """Each simultaneous decision observes earlier unclaimed reservations."""
+    service = budget(reserve_bytes=6 * GIB)
+    with service.reserve(Request(kind="configure", key="a")):
+        with service.reserve(Request(kind="build", key="b", parallel=12)) as build:
+            assert isinstance(build, Permit)
+            assert build.plan.initial_workers == 4
+            assert service.snapshot().headroom_bytes == 0
+            with service.reserve(Request(kind="ctest", key="c")) as refusal:
+                assert isinstance(refusal, Deferred) and refusal.reason == "memory"
+    assert service.snapshot().reserved_bytes == 0
+    assert not service.snapshot().recent
+
+
+def test_os_pressure_and_stale_sensor_block_starts(tmp_path):
+    """Observe commit exhaustion, ancestor bounds, pressure signals and missing data."""
+    service = budget()
+    host = service.host
+    service.host = replace(host, native=WindowsPressure(19 * GIB, 20 * GIB, None, False))
+    assert service.pressure() == ("critical", 0)
+    service.host = replace(host, native=WindowsPressure(None, None, 4 * GIB, False))
+    assert service.pressure() == ("normal", 4 * GIB)
+    for path, used in ((tmp_path, 7), (tmp_path / "child", 1)):
+        path.mkdir(exist_ok=True)
+        (path / "memory.max").write_text("10")
+        (path / "memory.current").write_text(str(used))
+    assert room((tmp_path, tmp_path / "child"), "memory.max", "memory.current") == 3
+    stalls = LinuxPressure(3 * GIB, "unlimited", None, Stalls(.4, .2), None, None, 0, 0)
+    service.host = replace(host, native=stalls)
+    assert service.pressure() == ("critical", 0)
+    service.host = replace(host, at=host.at - 10)
+    with service.reserve(Request(kind="clangd", key="x")) as refusal:
+        assert isinstance(refusal, Deferred) and refusal.reason == "stale"
+
+
+@pytest.mark.anyio
+async def test_deadline_cancellation_and_stop():
+    """Keep waiters uncharged and wake every pending request on shutdown."""
+    service = budget(max_total_workers=1)
+    with service.reserve(Request(kind="configure", key="a")):
+        with service.reserve(Request(kind="build", key="b")) as wait:
+            assert wait.reason == "workers"
+        deadline = asyncio.get_running_loop().time()
+        with pytest.raises(ResourceError, match="timed out.*No process started"):
+            await service.wait_for_change(wait.revision, deadline=deadline)
+        pending = [
+            asyncio.create_task(service.wait_for_change(wait.revision, deadline=deadline + 5))
+            for _ in range(2)
+        ]
+        await asyncio.sleep(0)
+        pending[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending[0]
+        service.stop_admission()
+        with pytest.raises(ResourceError, match="shutting down"):
+            await pending[1]
+    assert not service.bookings
+
+
+@pytest.mark.anyio
+async def test_dynamic_tokens_and_recovery(cpp_acceptance_project):
+    """Dynamic plans omit explicit parallelism and respect pressure and caller ceilings."""
+    runtime = create_runtime(cpp_acceptance_project, resource_policy=default_policy("manage"))
+    service = runtime.resources
+    service.capabilities = await service.platform.probe()
+    service.host = budget().host
+    request = Request(kind="build", key="a", parallel=3, build=runner())
+    environment = {}
+    try:
+        with service.reserve(request) as permit:
+            assert isinstance(permit, Permit)
+            assert permit.plan.strategy == "jobserver"
+            async with permit.launch(42, environment):
+                assert "--jobserver-auth=" in environment["MAKEFLAGS"]
+                assert permit.pool.slots == Slots(3, 3)
+                host = service.host
+                service.host = replace(host, available_bytes=0)
+                await service.regulate()
+                assert permit.pool.slots == Slots(1, 1)
+                service.host = host
+                await service.regulate()
+                assert permit.pool.slots == Slots(1, 1)
+                service.recover_at = 0
+                await service.regulate()
+                assert permit.pool.slots == Slots(2, 2)
+        assert not service.bookings
+        assert environment["MAKEFLAGS"] not in repr(service.snapshot())
+    finally:
+        await service.close()
+
+
+@pytest.mark.anyio
+async def test_jobserver_compatibility_and_external_owner():
+    """Select fixed counts for older tools and leave inherited pools untouched."""
+    service = budget()
+    service.capabilities = await LinuxPlatform().probe()
+    request = Request(kind="build", key="debug", build=runner("gnu_make", (4, 3)))
+    with service.reserve(request) as permit:
+        assert isinstance(permit, Permit)
+        assert permit.plan.strategy == "fixed"
+    with service.reserve(replace(request, build=runner("gnu_make", (4, 4)))) as permit:
+        assert isinstance(permit, Permit)
+        assert permit.plan.strategy == "jobserver"
+    inherited = replace(request, build=runner(external_jobserver=True))
+    with pytest.raises(ResourceError, match="MAKEFLAGS.*parallel"):
+        with service.reserve(inherited):
+            pytest.fail("A conflicting build must not be admitted")
+    with budget(allow_external_jobserver=True).reserve(inherited) as permit:
+        assert isinstance(permit, Permit)
+        assert permit.plan.strategy == "unchanged"
+
+
+@pytest.mark.anyio
+async def test_required_control_fails_before_launch(cpp_acceptance_project):
+    """Deny unverified mandatory limits without fabricating a process ID."""
+    policy = default_policy("manage")
+    work = tuple(
+        replace(
+            rule,
+            linux=LinuxLimits(memory_max_bytes=4 * GIB),
+            required_linux=frozenset({"memory_max"}),
+        ) for rule in policy.work
+    )
+    service = ResourceService(replace(policy, work=work), LinuxPlatform())
+    service.host = budget().host
+    runtime = create_runtime(cpp_acceptance_project)
+    with service.reserve(Request(kind="configure", key="a")) as permit:
+        with pytest.raises(ResourceError, match="required memory_max.*delegation"):
+            await runtime.processes.launch(sys.executable, ["-V"], permit=permit)
+    assert not runtime.processes.records
+    assert not service.bookings
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["observe", "manage"])
+async def test_process_owns_permit_and_admin_snapshot(cpp_acceptance_project, mode):
+    """Keep a live reservation beyond its caller scope, then release on cancellation."""
+    policy = default_policy(mode)
+    runtime = create_runtime(cpp_acceptance_project, resource_policy=policy)
+    service = runtime.resources
+    await service.initialize()
+    try:
+        service.host = budget().host
+        with service.reserve(Request(kind="clangd", key="abc")) as permit:
+            session = await runtime.processes.launch(
+                sys.executable,
+                ["-c", "import time; time.sleep(20)"],
+                permit=permit,
+            )
+        async with session:
+            snapshot = (await runtime.state_snapshot())["resources"]
+            assert snapshot["active"][0]["process_id"] == session.process_id
+            assert "time.sleep" not in repr(snapshot)
+            if mode == "observe":
+                assert isinstance(permit, Permit)
+                assert permit.plan.strategy == "unchanged"
+                assert permit.group.enforcement.coverage == "sample_only"
+            if mode == "manage" and sys.platform == "win32":
+                assert permit.group.enforcement.coverage == "before_exec"
+        assert not service.snapshot().active
+        assert service.snapshot().recent[-1].usage is not None
+        service.host = budget().host
+        with service.reserve(Request(kind="run_test", key="missing")) as other:
+            with pytest.raises(ProcessStartError, match="No process was started"):
+                await runtime.processes.launch(cpp_acceptance_project / "absent", permit=other)
+        assert not service.bookings
+        assert len(service.snapshot().recent) == 1
+    finally:
+        await runtime.processes.close()
+        await service.close()
+    assert service.monitor is None
+
+
+def test_operator_json_and_native_validation(tmp_path):
+    """Round-trip a complete strict policy and exclude malformed settings from errors."""
+    policy = default_policy("manage")
+    config = tmp_path / "resource.json"
+    config.write_bytes(TypeAdapter(ResourcePolicy).dump_json(policy))
+    args = argument_parser().parse_args(["--resource-policy", os.fspath(config)])
+    assert operator_policy(args) == policy
+    config.write_text('{"secret_key":"sensitive"}')
+    with pytest.raises(ValueError, match="--resource-policy.*ResourcePolicy") as caught:
+        operator_policy(args)
+    assert "sensitive" not in str(caught.value)
+    for limits, reason in (
+        ({"linux": LinuxLimits(memory_high_bytes=10, memory_max_bytes=5)}, "memory_high"),
+        ({"windows": WindowsLimits(active_processes=0)}, "active_processes"),
+    ):
+        with pytest.raises(ResourceError, match=reason):
+            budget(work=tuple(replace(w, **limits) for w in policy.work))
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX jobserver")
+async def test_fifo_reduction_waits_for_borrowed_token(tmp_path):
+    """Do not refund a busy compilation until its token has actually returned."""
+    fifo = FifoPool(os.fspath(tmp_path / "jobs"), 3, 3)
+    try:
+        assert fifo.transfer(2) == 2
+        assert os.read(fifo.fd, 1) == b"+"
+        assert await fifo.resize(1) == Slots(1, 2)
+        assert await fifo.resize(1) == Slots(1, 2)
+        os.write(fifo.fd, b"+")
+        assert await fifo.resize(1) == Slots(1, 1)
+    finally:
+        os.close(fifo.fd)
+
+
+@pytest.mark.anyio
+async def test_permit_is_single_use_and_released_after_cancel():
+    """Cancel a live owner and verify neither the reservation nor its child stays active."""
+    service = budget()
+    ready = asyncio.Event()
+
+    async def own(permit):
+        """Hold an active booking until the caller cancels this operation."""
+        async with permit.launch(1, {}):
+            ready.set()
+            await asyncio.Event().wait()
+
+    with service.reserve(Request(kind="run_test", key="test")) as decision:
+        assert isinstance(decision, Permit)
+        task = asyncio.create_task(own(decision))
+        await ready.wait()
+        with pytest.raises(ResourceError, match="expired.*No process started"):
+            async with decision.launch(2, {}):
+                pytest.fail("A claimed permit must never launch a second process")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not service.snapshot().active and not service.bookings
+    assert [item.process_id for item in service.snapshot().recent] == [1]
+
+
+@pytest.mark.anyio
+async def test_native_cap_and_failed_placement(cpp_acceptance_project, monkeypatch):
+    """Clamp worker counts to per-tree limits and report an already created process on failure."""
+    policy = default_policy("manage")
+    work = tuple(
+        replace(
+            rule,
+            windows=WindowsLimits(job_commit_bytes=4 * GIB),
+            linux=LinuxLimits(memory_max_bytes=4 * GIB),
+        )
+        for rule in policy.work
+    )
+    runtime = create_runtime(cpp_acceptance_project, resource_policy=replace(policy, work=work))
+    service = runtime.resources
+    service.host = budget().host
+
+    async def denied(_pid):
+        """Simulate failure after a child has been created and before normal handoff."""
+        raise ResourceError("parent_restriction", "Private control details")
+
+    with service.reserve(Request(kind="build", key="b")) as permit:
+        assert isinstance(permit, Permit)
+        assert permit.plan.initial_workers == 2
+        monkeypatch.setattr(permit, "bind", denied)
+        with pytest.raises(ProcessStartError, match="permissions.*process_get") as failure:
+            await runtime.processes.launch(
+                sys.executable,
+                ["-c", "import time; time.sleep(20)"],
+                permit=permit,
+            )
+    assert failure.value.process_id == 0
+    assert "Private control details" not in str(failure.value)
+    assert runtime.processes.records[0].status.current_status == "stopped"
+    assert not runtime.processes.sessions and not service.bookings
+    await service.close()
+
+
+@pytest.mark.anyio
+async def test_stale_booking_cannot_start_after_telemetry_loss():
+    """Verify the last sample again between admission and the process handoff."""
+    service = budget()
+    with service.reserve(Request(kind="run_test", key="test")) as decision:
+        assert isinstance(decision, Permit)
+        service.host = None
+        with pytest.raises(ResourceError, match="No process started.*fresh sample"):
+            async with decision.launch(1, {}):
+                pytest.fail("A stale permit must not start work")
+    assert not service.bookings and not service.snapshot().recent
+
+
+def test_only_complete_matching_peaks_raise_worker_estimates():
+    """Keep operator floors and exclude partial RSS and unrelated workload samples."""
+    service = ResourceService(default_policy("manage"), LinuxPlatform())
+    service.host = budget().host
+    usage = Usage(
+        at=time.monotonic(),
+        basis="cgroup_charge",
+        current_bytes=0,
+        peak_bytes=7 * GIB,
+        cpu_seconds=None,
+        read_bytes=None,
+        write_bytes=None,
+        processes=0,
+        tasks=0,
+        throttled_seconds=None,
+        oom_kills=0,
+        signaled_controls=frozenset(),
+        partial=False,
+    )
+    item = WorkSnapshot(
+        kind="build",
+        process_id=1,
+        plan=ExecutionPlan("fixed", 2, 8, None),
+        slots=None,
+        remaining_reservation_bytes=0,
+        usage=usage,
+        enforcement=None,
+    )
+    service.recent.extend(
+        (
+            replace(item, kind="ctest"),
+            replace(item, usage=replace(usage, basis="job_commit")),
+            replace(item, usage=replace(usage, partial=True)),
+        ),
+    )
+    assert service.estimate("build").worker_bytes == 3 * GIB // 2
+    service.recent.append(item)
+    assert service.estimate("build").worker_bytes == 3 * GIB
+    assert service.capacity(Request(kind="build", key="x")) == 3
+
+
+def test_effective_cpuset_ranges():
+    """Recognize normalized contiguous CPU ranges and reject parent restrictions."""
+    requested = {1, 2, 3, 5}
+    assert matches_cpus("1-3,5", requested)
+    assert not matches_cpus("1-2,5", requested)
+    assert not matches_cpus("1-1000000000", requested)

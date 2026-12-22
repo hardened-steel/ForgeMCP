@@ -425,6 +425,52 @@ kind and containing scope; document symbols form a collapsible document outline.
 Managed excerpts are captured with the tool result; external `root/` locations have
 no source preview because explicit external reads require confirmation.
 
+## Resource management for builds and clangd
+
+Run `forgemcp --workspace . --resource-mode manage` to share a memory and worker
+budget across CMake configure, build, CTest, direct tests and clangd in one
+server. Use `--resource-mode observe` for telemetry with the original commands
+and session lifetimes. The default `off` retains the previous behavior.
+
+Management starts with a 2 GiB physical memory reserve and a separate 2 GiB
+Windows commit reserve. A build budgets 1 GiB plus 1.5 GiB per worker, with
+eight workers shared across all operations. A caller's `parallel` is an upper
+bound. CMake waits up to 30 seconds for an available budget. A timeout before
+admission leaves the command unstarted. Build and configure still serialize.
+Verified Ninja 1.13+ and GNU Make 4.4+ can return worker slots as load increases.
+Other builds and CTest receive a fixed count. Compiler-internal threads and
+custom commands may consume more resources than the estimated cost.
+
+All confirmed clangd configurations stay selectable. By default manage mode
+starts clangd on demand, keeps at most two sessions and closes idle sessions
+after five minutes or sooner under pressure. A query spanning four configurations
+runs in groups. If an explicit query cannot start, free memory or wait for a
+build to finish. A Workspace edit can still complete without optional diagnostics.
+
+To customize estimates, worker counts, timeouts or native limits, generate the
+complete operator policy from the installed package and edit the JSON file.
+Memory amounts are in bytes and durations are in seconds.
+
+```sh
+python -c "from pathlib import Path; from pydantic import TypeAdapter; from forgemcp.resources.policy import default_policy; p=default_policy('manage'); Path('resources.json').write_bytes(TypeAdapter(type(p)).dump_json(p, indent=2))"
+forgemcp --workspace . --resource-policy resources.json
+```
+
+The file includes its own mode. Use it in place of `--resource-mode`.
+For a hard limit on one build tree, set that work entry's
+`windows` to `{"job_commit_bytes": 10737418240}` and `required_windows` to
+`["job_commit"]`, or set `linux` to `{"memory_max_bytes": 10737418240}` and
+`required_linux` to `["memory_max"]`. Linux enforcement also requires
+`--resource-cgroup /path/to/delegated/subtree` with the appropriate cgroup v2
+controllers already delegated. Otherwise Linux uses host and cgroup telemetry
+plus cooperative worker control. Required controls fail closed.
+
+Hard limits can fail allocations or cause a cgroup OOM kill. The defaults use
+estimates and leave hard memory ceilings unset. Each runtime manages its own
+children. Other applications, independent servers and retained process
+transcripts still consume memory. See [resource management](docs/architecture.md#resource-management)
+for the native mechanisms and fallback behavior.
+
 ## CMake profiles
 
 CMake owns which configurations can supply clangd compilation contexts. After a
@@ -458,7 +504,7 @@ also allowed for outdated configurations: a new successful File API generation
 can restore them even when later compilation fails. A successful build without
 regeneration does not refresh the input baseline. Failed configure/generate cannot
 reactivate old artifacts, and invalidation leaves build trees and databases intact.
-Unchanged contexts and database contents retain their clangd sessions.
+Unchanged contexts and database contents allow session reuse subject to the resource policy.
 
 Checks occur only during Workspace mutations, configure, and build. There are no
 filesystem watchers, polling, or background scans, and no guarantee of detecting

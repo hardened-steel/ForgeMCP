@@ -9,11 +9,11 @@ import locale
 import logging
 import os
 from collections.abc import AsyncGenerator, Mapping, Sequence
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from pydantic import Field
 import psutil
@@ -64,9 +64,13 @@ from .models import (
     TimeRange,
 )
 
+from .placement import Placement
 from .transcript import select_transcript
 from .text import describe_status, render_details, render_overview
 from . import host
+
+if TYPE_CHECKING:
+    from forgemcp.resources.service import Permit
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +85,7 @@ class ProcessRecord:
     transcript: list[ProcessLogEntry] = field(default_factory=list)
     next_line: int = 1
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    job: Any = field(default=None, repr=False)
+    placement: Placement | None = field(default=None, repr=False)
 
     def append_log(self, stream: ProcessStream, text: str, time: float) -> None:
         """Append under the record lock; all streams share one line sequence."""
@@ -106,14 +110,20 @@ class ProcessRecord:
             status=self.status.model_copy(),
         )
 
+    async def close_placement(self) -> None:
+        """Drop native handles and the permit reference before retaining the transcript."""
+        placement, self.placement = self.placement, None
+        if placement:
+            await placement.close()
+
     async def terminate(self, process: Process) -> None:
         """Stop the process and its current descendants, escalating after two seconds."""
         try:
             children = psutil.Process(process.pid).children(recursive=True)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             children = []
-        host.close_process_job(self.job)
-        self.job = None
+        if self.placement:
+            await self.placement.terminate()
         # Capture descendants before their parent exits and they are reparented.
         for child in reversed(children):
             with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
@@ -438,6 +448,7 @@ class ProcessService:
         inherit_environment: bool = True,
         encoding: ProcessEncoding = ProcessEncoding('default'),
         timeout: ProcessTimeout = ProcessTimeout(),
+        permit: Permit | None = None,
     ) -> ProcessSession:
         """Start a process; manage its streams with async with await service.launch(...)."""
         working_directory = (cwd or self.root).resolve()
@@ -468,30 +479,40 @@ class ProcessService:
         stdin_encoder = ChunkEncoder(encoding)
         self.id_counter += 1
 
-        try:
-            process = await asyncio.create_subprocess_exec(
-                executable,
-                *arguments,
-                cwd=working_directory,
-                env=child_environment,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except OSError as error:
-            raise ProcessStartError(
-                f"Cannot start executable {display_value(str(executable))}: "
-                f"{os_error_reason(error)}. "
-                "No process was started; check that the executable exists, is permitted to run, "
-                "and has a native executable format supported by this host."
-            ) from error
-
-        status = ProcessStatus(pid=process.pid, current_status="running")
+        async with AsyncExitStack() as stack:
+            group = None
+            if permit:
+                group = await stack.enter_async_context(
+                    permit.launch(summary.process_id, child_environment)
+                )
+            placement = Placement(group, permit)
+            with placement.command(executable, arguments) as command:
+                process = await placement.spawn(
+                    command,
+                    executable,
+                    working_directory,
+                    child_environment,
+                )
+                status = ProcessStatus(pid=process.pid, current_status="running")
+                record = ProcessRecord(summary, status)
+                self.records[summary.process_id] = record
+                record.placement = placement
+                try:
+                    await placement.bind(process.pid, stack)
+                except (OSError, psutil.Error, ProcessError, asyncio.CancelledError) as error:
+                    await record.terminate(process)
+                    record.placement = None
+                    status.current_status = "stopped"
+                    if isinstance(error, asyncio.CancelledError):
+                        raise
+                    failure = ProcessStartError(
+                        "Resource placement failed. Check operator limits and OS permissions. "
+                        f"Inspect process_get(process_id={summary.process_id})."
+                    )
+                    failure.process_id = summary.process_id
+                    raise failure from error
         stdin = asyncio.Queue[str | None]()
         output = asyncio.Queue[ProcessOutput | None]()
-        record = ProcessRecord(summary, status)
-        record.job = host.process_job(process.pid)
-        self.records[summary.process_id] = record
         session = ProcessSession(
             process,
             record,
@@ -879,8 +900,10 @@ class ProcessSession:
                 if self.failure is None:
                     self.failure = error
             finally:
-                host.close_process_job(self.record.job)
-                self.record.job = None
+                try:
+                    await self.record.close_placement()
+                except (OSError, ProcessError) as error:
+                    self.failure = self.failure or error
                 async with self.record.lock:
                     if self.record.status.current_status == "running":
                         self.record.status.current_status = (
