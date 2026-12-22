@@ -68,6 +68,7 @@
 .rm-detail .rm-timeline { padding: 0 0 14px; border: 0; }
 .rm-chart { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(300px, 1fr); align-items: start; gap: 16px 36px; margin: 12px 0 8px; }
 .rm-timeline p { margin: 5px 0 0; font-size: 11px; }
+.rm-timeline .rm-resize-failure { color: var(--fm-warning); font-size: 12px; font-weight: 600; }
 .rm-figure { margin: 0; font-size: 11px; color: var(--fm-muted); }
 .rm-figure figcaption { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
 .rm-line-label { display: inline-flex; align-items: center; gap: 7px; }

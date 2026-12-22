@@ -7,6 +7,7 @@ from typing import Protocol, TypedDict
 
 from pydantic import BaseModel, Field
 
+from forgemcp.resources.errors import LaunchDeferred
 from forgemcp.resources.service import Permit
 from forgemcp.process.errors import ProcessError
 from forgemcp.process.models import ProcessTimeout
@@ -199,6 +200,8 @@ def create_spec(
                     if line.strip():
                         await on_line(line)
                 return await session.wait(), session.process_id
+        except LaunchDeferred:
+            raise
         except ProcessError as error:
             raise ToolCommandError(
                 str(error),

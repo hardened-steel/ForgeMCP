@@ -2,6 +2,7 @@
 
 from forgemcp.process.errors import ProcessError
 
+from .models import Deferred
 from .os_resources import Control
 
 
@@ -21,3 +22,16 @@ class ResourceError(ProcessError):
         self.reason = reason
         self.control = control
         self.process_id = process_id
+
+
+class LaunchDeferred(ResourceError):
+    """Signal a transient admission refusal exclusively before process creation."""
+
+    def __init__(self, decision: Deferred) -> None:
+        """Preserve the refusal across toolchain adapters without exposing launch arguments."""
+        super().__init__(
+            decision.reason,
+            "Resource conditions changed. No process started. "
+            "Wait for a fresh sample and sufficient free memory.",
+        )
+        self.decision = decision

@@ -266,6 +266,13 @@ function buildTimeline(work, recent) {
   const title = recent ? "Last build parallelism" : "Build parallelism";
   const name = [work.key, runners[work.runner], `#${work.process_id}`].filter(Boolean).join(" · ");
   box.append(el("div", "rm-heading", null, [el("h4", "", title), el("span", "rm-muted", name)]));
+  const failure = work.last_resize_failure;
+  if (failure) {
+    const code = failure.native_code == null ? "" : ` (OS code ${failure.native_code})`;
+    box.append(el("p", "rm-resize-failure",
+      `Last jobserver resize failure at ${duration(failure.elapsed_seconds)} · ` +
+      `Target ${failure.target} · ${label(failure.reason)}${code}`));
+  }
   if (slots && changes?.length) {
     box.append(el("div", "rm-chart", null, [
       slotChart(changes, work.elapsed_seconds, plan.ceiling),

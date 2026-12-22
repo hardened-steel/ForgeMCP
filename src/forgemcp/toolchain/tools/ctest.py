@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 
 from pydantic import BaseModel, Field
 
+from forgemcp.resources.errors import LaunchDeferred
 from forgemcp.resources.service import Permit
 from forgemcp.diagnostics import os_error_reason
 from forgemcp.process.errors import ProcessError
@@ -116,6 +117,27 @@ class Methods(TypedDict):
     test: Test
 
 
+def test_options(
+    configuration: str | None,
+    names: Sequence[str] | None,
+    parallel: int | None,
+    permit: Permit | None,
+) -> list[str]:
+    """Apply selection and the worker count from this particular admission attempt."""
+    arguments = []
+    if configuration is not None:
+        arguments.extend(("--build-config", configuration))
+    if names is not None:
+        pattern = "^(" + "|".join(re.escape(name) for name in names) + ")$"
+        arguments.extend(("--tests-regex", pattern))
+    parallel = (
+        permit.plan.initial_workers if permit and permit.plan.strategy == "fixed" else parallel
+    )
+    if parallel is not None:
+        arguments.extend(("--parallel", str(parallel)))
+    return arguments
+
+
 def create_spec(
     path: Path,
     processes: ProcessService,
@@ -194,16 +216,7 @@ def create_spec(
         arguments.extend(("--output-junit", str(report_path), "--output-on-failure"))
         if preset is None:
             arguments.append("--no-tests=error")
-        if configuration is not None:
-            arguments.extend(("--build-config", configuration))
-        if names is not None:
-            pattern = "^(" + "|".join(re.escape(name) for name in names) + ")$"
-            arguments.extend(("--tests-regex", pattern))
-        parallel = (
-            permit.plan.initial_workers if permit and permit.plan.strategy == "fixed" else parallel
-        )
-        if parallel is not None:
-            arguments.extend(("--parallel", str(parallel)))
+        arguments.extend(test_options(configuration, names, parallel, permit))
         buffers = {"stdout": "", "stderr": ""}
 
         async def parse_progress(line: str) -> None:
@@ -240,6 +253,8 @@ def create_spec(
                 process_id=session.process_id,
                 tests=cases,
             )
+        except LaunchDeferred:
+            raise
         except (ProcessError, ToolParserError) as error:
             raise ToolCommandError(
                 str(error),

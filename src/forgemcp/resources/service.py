@@ -11,13 +11,14 @@ import time
 
 import psutil
 
-from .errors import ResourceError
+from .errors import LaunchDeferred, ResourceError
 from .models import (
     AnalysisBudget,
     Deferred,
     ExecutionPlan,
     Pressure,
     Request,
+    ResizeFailure,
     ResourcePolicy,
     ResourceSnapshot,
     SlotChange,
@@ -52,6 +53,8 @@ class Permit:  # pylint: disable=too-many-instance-attributes
     request: Request
     started: float = 0
     changes: deque[SlotChange] = field(default_factory=lambda: deque(maxlen=64))
+    last_resize_failure: ResizeFailure | None = None
+    admission_timer: asyncio.Timeout | None = None
     claimed: bool = False
     process_id: int | None = None
     group: ProcessGroup | None = None
@@ -105,6 +108,7 @@ class Permit:  # pylint: disable=too-many-instance-attributes
             requested_parallel=self.request.parallel,
             elapsed_seconds=self.elapsed,
             slot_changes=tuple(self.changes),
+            last_resize_failure=self.last_resize_failure,
             process_id=self.process_id,
             plan=self.plan,
             slots=self.pool.slots if self.pool else None,
@@ -151,6 +155,24 @@ class Permit:  # pylint: disable=too-many-instance-attributes
                 await self.group.bind(pid, psutil.Process(pid).create_time())
         return self.group
 
+    def check_launch(self) -> None:
+        """Revalidate the reserved growth against the most recent host sample before spawn."""
+        if self.service.stopping:
+            raise ResourceError("closed", "Server shutting down. No process started.")
+        if self.service.policy.mode != "manage":
+            return
+        pressure, available = self.service.pressure(exclude=self)
+        if pressure != "critical" and available is not None and self.remaining <= available:
+            return
+        raise LaunchDeferred(
+            Deferred(
+                self.service.revision,
+                "stale" if available is None else "memory",
+                self.remaining,
+                available,
+            ),
+        )
+
     @asynccontextmanager
     async def launch(
         self,
@@ -160,14 +182,7 @@ class Permit:  # pylint: disable=too-many-instance-attributes
         """Transfer this booking to ProcessService exactly once, including on failure."""
         if self.claimed or self not in self.service.bookings or self.service.stopping:
             raise ResourceError("expired", "Resource permit expired. No process started.")
-        if self.service.policy.mode == "manage":
-            pressure, _ = self.service.pressure()
-            if pressure in ("critical", "unknown"):
-                raise ResourceError(
-                    "telemetry_lost" if pressure == "unknown" else "expired",
-                    "Resource conditions changed. No process started. "
-                    "Wait for a fresh sample and sufficient free memory.",
-                )
+        self.check_launch()
         self.claimed = True
         try:
             async with AsyncExitStack() as stack:
@@ -179,6 +194,13 @@ class Permit:  # pylint: disable=too-many-instance-attributes
                             "native_failure",
                             "No process started. Check resource permissions and temp storage.",
                         ) from error
+                self.check_launch()
+                if self.admission_timer:
+                    deadline = self.admission_timer.when()
+                    if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+                        raise TimeoutError
+                    self.admission_timer.reschedule(None)
+                    self.admission_timer = None
                 self.started = time.monotonic()
                 self.process_id = process_id
                 if self.pool:
@@ -265,8 +287,8 @@ class ResourceService:  # pylint: disable=too-many-instance-attributes
                 self.recent.append(replace(permit.snapshot(), remaining_reservation_bytes=0))
             self.publish()
 
-    def pressure(self) -> tuple[Pressure, int | None]:
-        """Compute available bytes after unobserved reservations and stale data checks."""
+    def pressure(self, *, exclude: Permit | None = None) -> tuple[Pressure, int | None]:
+        """Check telemetry and charge outstanding growth once, excluding a plan under review."""
         host = self.host
         if (
             not host or host.available_bytes is None
@@ -274,7 +296,8 @@ class ResourceService:  # pylint: disable=too-many-instance-attributes
         ):
             return "unknown", None
         capacity, critical, constrained = pressure_limits(host, self.policy)
-        free = max(0, capacity - sum(permit.remaining for permit in self.bookings))
+        reserved = sum(p.remaining for p in self.bookings if p is not exclude)
+        free = max(0, capacity - reserved)
         if critical:
             return "critical", 0
         if any(item.usage and item.usage.signaled_controls for item in self.bookings):
@@ -491,7 +514,15 @@ class ResourceService:  # pylint: disable=too-many-instance-attributes
                 self.recover_at = now + self.policy.recovery_seconds
             try:
                 await item.resize(target, state.pressure)
-            except (ResourceError, OSError):
+            except (ResourceError, OSError) as error:
+                native = error.__cause__ if isinstance(error, ResourceError) else error
+                reason = error.reason if isinstance(error, ResourceError) else "native_failure"
+                item.last_resize_failure = ResizeFailure(
+                    item.elapsed,
+                    target,
+                    reason,
+                    getattr(native, "winerror", None) or getattr(native, "errno", None),
+                )
                 self.recover_at = now + self.policy.recovery_seconds
 
     async def refresh(self) -> None:

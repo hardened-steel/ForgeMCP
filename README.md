@@ -437,8 +437,11 @@ and session lifetimes. The default `off` retains the previous behavior.
 Management starts with a 2 GiB physical memory reserve and a separate 2 GiB
 Windows commit reserve. A build budgets 1 GiB plus 1.5 GiB per worker, with
 eight workers shared across all operations. A caller's `parallel` is an upper
-bound. CMake waits up to 30 seconds for an available budget. A timeout before
-admission leaves the command unstarted. Build and configure still serialize.
+bound. Each CMake command has one 30-second admission deadline by default.
+If memory drops or measurements go stale during launch preparation, ForgeMCP
+releases the reservation and checks the budget again within that deadline.
+Timeouts report the last refusal when available. Once process creation starts,
+ForgeMCP never retries the command automatically. Build and configure still serialize.
 Verified Ninja 1.13+ and GNU Make 4.4+ can return worker slots as load increases.
 Other builds and CTest receive a fixed count. Compiler-internal threads and
 custom commands may consume more resources than the estimated cost.
@@ -446,7 +449,8 @@ custom commands may consume more resources than the estimated cost.
 All confirmed clangd configurations stay selectable. By default manage mode
 starts clangd on demand, keeps at most two sessions and closes idle sessions
 after five minutes or sooner under pressure. A query spanning four configurations
-runs in groups. If an explicit query cannot start, free memory or wait for a
+runs in groups that share one resource deadline. The query's own timeout still
+bounds the entire analysis. If an explicit query cannot start, free memory or wait for a
 build to finish. A Workspace edit can still complete without optional diagnostics.
 
 In the admin panel, select the server and open **Monitors**. The resource
@@ -458,6 +462,8 @@ measure different things. A dash means no reading is available.
 The build chart tracks issued slots and the jobserver target over elapsed time.
 A lower target can take effect in stages while busy workers return slots.
 Issued slots describe permitted concurrency. Actual running jobs can be fewer.
+If a resize fails, the chart shows the last failure time, requested target,
+reason and OS error code when available. It remains visible after recovery.
 Fixed and unmanaged builds show their scheduling mode instead of a time series.
 **Recent operations** retains the last 32 completed operations in this instance,
 including up to 64 changes per dynamic build. History resets on server restart.

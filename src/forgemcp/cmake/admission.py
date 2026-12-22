@@ -1,23 +1,22 @@
-"""Choose a verified CMake worker mechanism and coordinate the mutation lock."""
+"""Recheck the CMake runner and build inputs under the admission lock."""
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
-from dataclasses import replace
+from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
 from forgemcp.process.errors import ProcessError
-from forgemcp.resources.errors import ResourceError
-from forgemcp.resources.models import BuildRunner, Deferred, Request
-from forgemcp.resources.service import Permit
+from forgemcp.resources.errors import LaunchDeferred
+from forgemcp.resources.models import BuildRunner
 from forgemcp.toolchain.errors import ToolchainError
 
-from .models import CMakeProfile
+from .errors import CMakeError
+from .file_api import generation, read_generation
+from .models import CMakeBuildResult, CMakeProfile
 
 if TYPE_CHECKING:
     from .service import CMakeService
@@ -78,48 +77,64 @@ async def build_runner(
 
 
 @asynccontextmanager
-async def admission(
+async def build_inputs(
     service: CMakeService,
-    request: Request,
-    profile: CMakeProfile | None = None,
-    preset: str | None = None,
-) -> AsyncGenerator[Permit | None]:
-    """Reserve inside the mutation lock, always releasing it before waiting for capacity."""
-    lock = (
-        service.operation_lock if request.kind in ("configure", "build") else nullcontext()
-    )
-    resources = service.resources
-    if not resources or resources.policy.mode != "manage":
-        reservation = resources.reserve(request) if resources else nullcontext()
-        async with lock:
-            with reservation as decision:
-                yield decision
-        return
-    deadline = asyncio.get_running_loop().time() + resources.policy.wait_seconds
-    versions: dict[Path, str] = {}
-    while True:
-        async with AsyncExitStack() as stack:
-            try:
-                async with asyncio.timeout_at(deadline):
-                    await stack.enter_async_context(lock)
-                    decision = resources.capacity(request)
-                    if not isinstance(decision, Deferred):
-                        if profile:
-                            runner = await build_runner(
-                                service,
-                                profile if preset is None else None,
-                                profile.toolset_id,
-                                versions,
-                            )
-                            request = replace(request, build=runner)
-                        decision = stack.enter_context(resources.reserve(request))
-            except TimeoutError as error:
-                raise ResourceError(
-                    "deadline",
-                    f"Resource admission timed out after {resources.policy.wait_seconds:g}s. "
-                    "No requested command started. Wait for other CMake operations to finish.",
-                ) from error
-            if not isinstance(decision, Deferred):
-                yield decision
-                return
-        await resources.wait_for_change(decision.revision, deadline=deadline)
+    profile: CMakeProfile,
+    result: CMakeBuildResult,
+) -> AsyncGenerator[None]:
+    """Preserve the confirmed baseline when transient pressure prevented a launch."""
+    previous = None
+    try:
+        if profile.build_directory is not None:
+            service.inputs[profile.build_directory].verify(
+                service.project_root,
+                service.storage_root,
+            )
+            await service.publish_configurations()
+            previous = generation(service.build_path(profile.build_directory))
+        yield
+    except LaunchDeferred:
+        raise
+    except BaseException:
+        await finish_build(service, profile, previous, False, result)
+        raise
+    await finish_build(service, profile, previous, True, result)
+
+
+async def finish_build(
+    service: CMakeService,
+    profile: CMakeProfile,
+    previous: str | None,
+    completed: bool,
+    result: CMakeBuildResult,
+) -> None:
+    """Publish the final build generation while holding the command lock."""
+    try:
+        context = profile.compilation_context
+        if context is not None:
+            service.configurations[context.id] = context
+        if profile.build_directory is not None:
+            service.inputs[profile.build_directory].verify(
+                service.project_root,
+                service.storage_root,
+            )
+            if (
+                not completed
+                or generation(service.build_path(profile.build_directory)) is None
+            ):
+                service.inputs[profile.build_directory].current = False
+            if completed:
+                snapshot = read_generation(
+                    service.build_path(profile.build_directory),
+                    previous,
+                    service.project_root,
+                    service.storage_root,
+                )
+                if snapshot is not None:
+                    service.inputs[profile.build_directory] = snapshot
+    except (CMakeError, OSError) as error:
+        if profile.build_directory is not None:
+            service.inputs[profile.build_directory].current = False
+        result.error = result.error or str(error)
+    finally:
+        await service.publish_configurations(refresh=completed)

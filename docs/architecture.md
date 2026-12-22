@@ -571,11 +571,18 @@ eager clangd startup unchanged. Management uses the following rules.
   can increase the next per-worker estimate for that kind of work. The
   configured cost is the floor. Partial observations and different accounting
   bases are excluded. CPU capacity and activity are separate metrics.
-- `cmake/admission.py` reserves inside the existing configure/build mutation
-  lock. It releases that lock before waiting on a revision and reacquires it
-  before checking again. Each test invocation has its own reservation. The
-  separate resource wait budget precedes the process timeout. There is no
-  automatic retry of started commands.
+- `resources/admission.py` handles both an initial `Deferred` and a transient
+  `LaunchDeferred` from the last budget checks before and after native group
+  preparation. The latter checks exclude the permit itself from other reserved
+  growth. Both paths release the reservation and any CMake mutation lock before
+  waiting on a revision. One monotonic deadline covers lock acquisition, runner
+  verification, preparation and retries. The last refusal survives subsequent
+  lock waits. At handoff the permit disarms the admission timer before spawn.
+  Started commands, placement errors and permanent policy failures never retry.
+- Each CMake command and direct test gets its own admission. Configure and
+  build recheck the build directory under the same lock on each attempt.
+  A deferred build preserves the last confirmed input baseline. A new plan
+  may use fewer workers. The process timeout remains independent.
 - For a plain build, the cached generator and make program must match a
   registered tool before its version is probed. Only verified Ninja 1.13+
   or GNU Make 4.4+ with compatible child settings get a private jobserver.
@@ -843,7 +850,10 @@ diagnostics do not imply that the global background index is fully up to date.
 With resource management off or observing, `ClangdService` eagerly starts and
 retains a session for each available context. In manage mode it maintains the
 complete catalog and opens sessions on demand. Queries run in bounded groups
-under one operation deadline. The analysis lock pins active sessions through
+under one operation deadline. All groups of a query share an admission deadline
+for new connections. Retries cover only connection startup, leaving successful
+sessions, LSP initialization and document operations outside the retry loop.
+The analysis lock pins active sessions through
 document cleanup. Least recently used sessions yield space to later groups.
 A housekeeping task rechecks idle time and pressure under that lock and closes
 idle sessions or requests optional reclaim. A deferred explicit request names
@@ -1319,6 +1329,9 @@ The **Monitors** resource view joins each work record to its OS PID by the
 ForgeMCP process ID. Each dynamic build retains the last 64 jobserver transitions
 on its permit, starting with its initial allocation. The sampler records changes
 in target or issued count, including pending reductions and later token returns.
+The last resize failure is recorded separately with its elapsed time, requested
+target, reason code and optional native error number. It survives later successful
+resizes and final accounting without exposing an endpoint or error text.
 Elapsed times use the server monotonic clock. The final snapshot freezes the
 history before the permit is released. The browser draws a step chart and a
 numeric change log from these events, so the two-second refresh interval does

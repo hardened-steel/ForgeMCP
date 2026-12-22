@@ -233,10 +233,10 @@ async def clangd_setup(cpp_acceptance_project, request) -> AsyncGenerator[Simple
         """Validate the requested project and database and yield a tracked scripted peer."""
         assert project == workspace.root
         assert (database / "compile_commands.json").is_file()
-        peer = LspPeer(project)
-        peers.append(peer)
-        scope = permit.launch(len(peers), {}) if permit else nullcontext()
+        scope = permit.launch(len(peers) + 1, {}) if permit else nullcontext()
         async with scope:
+            peer = LspPeer(project)
+            peers.append(peer)
             try:
                 yield peer
             finally:
@@ -245,7 +245,7 @@ async def clangd_setup(cpp_acceptance_project, request) -> AsyncGenerator[Simple
     cmake = analysis_project(workspace, connect)
     resources = None
     if getattr(request, "param", None) == "manage":
-        policy = replace(default_policy("manage"), max_clangd_sessions=1)
+        policy = replace(default_policy("manage"), max_clangd_sessions=1, wait_seconds=.5)
         resources = ResourceService(policy, PortablePlatform())
         resources.host = HostSample(time.monotonic(), 32 * GIB, 24 * GIB, 8, 0, GIB, None)
     service = ClangdService(

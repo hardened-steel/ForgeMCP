@@ -119,6 +119,16 @@ class SlotChange:
 
 
 @dataclass(frozen=True)
+class ResizeFailure:
+    """Keep the last failed jobserver request separate from confirmed slot changes."""
+
+    elapsed_seconds: float
+    target: int
+    reason: str
+    native_code: int | None
+
+
+@dataclass(frozen=True)
 class WorkSnapshot:  # pylint: disable=too-many-instance-attributes
     """Expose one bounded attempt identified by its ForgeMCP process ID."""
 
@@ -134,6 +144,7 @@ class WorkSnapshot:  # pylint: disable=too-many-instance-attributes
     requested_parallel: int | None = None
     elapsed_seconds: float = 0
     slot_changes: tuple[SlotChange, ...] = ()
+    last_resize_failure: ResizeFailure | None = None
 
 
 @dataclass(frozen=True)

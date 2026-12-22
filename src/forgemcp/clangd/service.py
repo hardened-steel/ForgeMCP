@@ -9,7 +9,7 @@ import logging
 import os
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Literal, cast
@@ -27,9 +27,10 @@ from forgemcp.completion import Complete
 from forgemcp.diagnostics import available_values, display_value, os_error_reason
 from forgemcp.process.errors import ProcessError
 from forgemcp.progress import Progress, progress
+from forgemcp.resources.admission import Admission
 from forgemcp.resources.errors import ResourceError
-from forgemcp.resources.models import Deferred, Request
-from forgemcp.resources.service import ResourceService
+from forgemcp.resources.models import Request
+from forgemcp.resources.service import Permit, ResourceService
 from forgemcp.text import tool_result
 from forgemcp.toolchain.errors import ToolchainError
 from forgemcp.toolchain.service import ToolchainService
@@ -437,6 +438,7 @@ class ClangdService(ResultProvider[WorkspaceContext]):
         context: CompilationContext,
         on_progress: Progress | None,
         timeout: float,
+        deadline: float | None = None,
     ) -> ClangdSession:
         """Reuse a healthy context session or create and initialize its owned connection."""
         running = self.sessions.get(context.id)
@@ -452,25 +454,32 @@ class ClangdService(ResultProvider[WorkspaceContext]):
         database = self.workspace.resolve_workspace_path(context.compilation_database)
         fingerprint = self.fingerprint(context)
         lifetime = AsyncExitStack()
+
+        async def connect(permit: Permit | None) -> clangd.Connection:
+            """Transfer a successful connection to the retained session's lifetime."""
+            return await lifetime.enter_async_context(
+                methods["connect"](
+                    self.workspace.root,
+                    database.parent,
+                    **({"permit": permit} if permit else {}),
+                ),
+            )
+
         session = None
         try:
-            request = Request(kind="clangd", key=context.id)
-            reservation = self.resources.reserve(request) if self.resources else nullcontext()
-            with reservation as decision:
-                if isinstance(decision, Deferred):
-                    raise ClangdCapacityError(
-                        f"Configuration {display_value(context.id)} clangd admission deferred "
-                        f"({decision.reason}). Free memory, wait for "
-                        "active builds to finish or select fewer configurations."
-                    )
-                connection = await lifetime.enter_async_context(
-                    methods["connect"](
-                        self.workspace.root,
-                        database.parent,
-                        **({"permit": decision} if decision else {}),
-                    ),
-                )
-            session = ClangdSession(connection, self.workspace, context)
+            admission = Admission(
+                self.resources,
+                Request(kind="clangd", key=context.id),
+                deadline,
+            )
+            try:
+                session = ClangdSession(await admission.run(connect), self.workspace, context)
+            except ResourceError as error:
+                if error.reason != "deadline":
+                    raise
+                raise ClangdCapacityError(
+                    f"Configuration {display_value(context.id)} clangd. {error}"
+                ) from error
             await session.initialize(on_progress=on_progress, timeout=timeout)
         except BaseException:
             try:
@@ -524,11 +533,13 @@ class ClangdService(ResultProvider[WorkspaceContext]):
         operation: Callable[[ClangdSession], Awaitable[T]],
         on_progress: Progress | None,
         timeout: float,
+        *,
+        deadline: float | None,
     ) -> T:
         """Run an operation in one context and discard its session on failure or cancellation."""
         session = None
         try:
-            session = await self.session(context, on_progress, timeout)
+            session = await self.session(context, on_progress, timeout, deadline)
             answer = await operation(session)
             self.sessions[context.id].last_used = time.monotonic()
             self.sessions[context.id].reclaim_requested = False
@@ -593,12 +604,21 @@ class ClangdService(ResultProvider[WorkspaceContext]):
     ) -> list[T]:
         """Run bounded waves in input order without evicting any in-flight session."""
         answers: list[T] = []
+        deadline = None
+        if self.managed and self.resources:
+            deadline = asyncio.get_running_loop().time() + self.resources.policy.wait_seconds
         while contexts:
             width = await self.prepare_wave(contexts)
             wave, contexts = contexts[:width], contexts[width:]
             results = await asyncio.gather(
                 *(
-                    self.run_context(context, operation, on_progress, timeout)
+                    self.run_context(
+                        context,
+                        operation,
+                        on_progress,
+                        timeout,
+                        deadline=deadline,
+                    )
                     for context in wave
                 ),
                 return_exceptions=True,

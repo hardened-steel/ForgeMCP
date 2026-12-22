@@ -911,6 +911,7 @@ async def test_managed_admission_releases_mutation_lock_and_caps_operations(setu
     failure = failed.structured_content["result"][0]
     assert failure["profile"] == "managed" and failure["process_id"] is None
     assert "timed out" in failure["error"] and "No process started" in failure["error"]
+    assert "(memory)" in failure["error"] and "available 0 bytes" in failure["error"]
     setup.build.assert_awaited_once()
     assert not resources.bookings
 

@@ -11,6 +11,7 @@ from typing import Protocol, TypedDict
 
 from pydantic import JsonValue
 
+from forgemcp.resources.errors import LaunchDeferred
 from forgemcp.resources.service import Permit
 from forgemcp.process.errors import ProcessError
 from forgemcp.process.models import ProcessEncoding, ProcessTimeout
@@ -303,6 +304,8 @@ def create_spec(
                 **({"permit": permit} if permit else {}),
             ) as session:
                 yield Connection(session)
+        except LaunchDeferred:
+            raise
         except ProcessError as error:
             raise ToolCommandError(
                 f"Cannot run clangd. {error}",

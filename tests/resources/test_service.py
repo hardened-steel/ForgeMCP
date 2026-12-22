@@ -1,8 +1,10 @@
 """Exercise common admission, native control guarantees and process ownership."""
 
 import asyncio
+import errno
 from dataclasses import replace
 import os
+from pathlib import Path
 import sys
 import time
 
@@ -10,7 +12,8 @@ from pydantic import TypeAdapter
 import pytest
 
 from forgemcp.process.errors import ProcessStartError
-from forgemcp.resources.errors import ResourceError
+from forgemcp.resources.admission import Admission
+from forgemcp.resources.errors import LaunchDeferred, ResourceError
 from forgemcp.resources.jobserver import FifoPool
 from forgemcp.resources.linux import LinuxPlatform, matches_cpus, room
 from forgemcp.resources.models import (
@@ -35,6 +38,7 @@ from forgemcp.resources.policy import GIB, default_policy
 from forgemcp.resources.portable import PortablePlatform
 from forgemcp.resources.service import Permit, ResourceService
 from forgemcp.server import argument_parser, create_runtime, operator_policy
+from forgemcp.toolchain.tools import clangd, cmake, ctest
 
 
 def budget(**settings) -> ResourceService:
@@ -154,6 +158,49 @@ async def test_dynamic_tokens_and_recovery(cpp_acceptance_project):
         assert recent["elapsed_seconds"] >= live["elapsed_seconds"]
         assert not service.bookings
         assert environment["MAKEFLAGS"] not in repr(service.snapshot())
+    finally:
+        await service.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("native", [True, False])
+async def test_failed_resize_remains_visible_after_recovery(
+    cpp_acceptance_project,
+    monkeypatch,
+    native,
+):
+    """Retain the last safe error and keep failed targets out of the slot history."""
+    runtime = create_runtime(cpp_acceptance_project, resource_policy=default_policy("manage"))
+    service = runtime.resources
+    service.capabilities = await service.platform.probe()
+    service.host = budget().host
+    request = Request(kind="build", key="test", build=runner(), parallel=3)
+
+    async def fail(_target):
+        """Simulate an endpoint error with a private filename or a policy failure."""
+        if native:
+            raise OSError(errno.EIO, "private message", "private endpoint")
+        raise ResourceError("invalid_policy", "private policy details")
+
+    try:
+        with service.reserve(request) as permit:
+            assert isinstance(permit, Permit)
+            async with permit.launch(41, {}):
+                service.host = replace(service.host, available_bytes=0)
+                with monkeypatch.context() as patch:
+                    patch.setattr(permit.pool, "resize", fail)
+                    await service.regulate()
+                live = (await runtime.state_snapshot())["resources"]["active"][0]
+                failure = live["last_resize_failure"]
+                assert failure["target"] == 1 and failure["elapsed_seconds"] >= 0
+                assert failure["reason"] == ("native_failure" if native else "invalid_policy")
+                assert failure["native_code"] == (errno.EIO if native else None)
+                assert "private" not in repr(live)
+                assert len(live["slot_changes"]) == 1 and live["slots"]["issued"] == 3
+                await service.regulate()
+                assert permit.pool.slots == Slots(1, 1)
+        recent = (await runtime.state_snapshot())["resources"]["recent"][0]
+        assert recent["last_resize_failure"] == failure and len(recent["slot_changes"]) == 2
     finally:
         await service.close()
 
@@ -354,6 +401,72 @@ async def test_stale_booking_cannot_start_after_telemetry_loss():
             async with decision.launch(1, {}):
                 pytest.fail("A stale permit must not start work")
     assert not service.bookings and not service.snapshot().recent
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["configure", "build", "ctest", "clangd"])
+async def test_adapters_preserve_late_refusal_before_spawn(cpp_acceptance_project, kind):
+    """Keep the typed refusal and avoid process records across real toolchain wrappers."""
+    project = cpp_acceptance_project
+    (project / "compile_commands.json").write_text("[]")
+    processes = create_runtime(project).processes
+    service = budget()
+    adapter = {"clangd": clangd, "ctest": ctest}.get(kind, cmake)
+    methods = adapter.create_spec(Path(sys.executable), processes).methods
+    with service.reserve(Request(kind=kind, key="test")) as permit:
+        service.host = None
+        with pytest.raises(LaunchDeferred, match="No process started") as failure:
+            if kind == "clangd":
+                async with methods["connect"](project, project, permit=permit):
+                    pytest.fail("A deferred clangd must not initialize")
+            elif kind == "ctest":
+                await methods["test"](
+                    project,
+                    project,
+                    report_path=project / "result.xml",
+                    permit=permit,
+                )
+            else:
+                await methods[kind](project, project, permit=permit)
+    assert failure.value.decision.reason == "stale"
+    assert not processes.records and not service.bookings and not service.recent
+
+
+@pytest.mark.anyio
+async def test_admission_disarms_before_execution_and_never_replays_started_work():
+    """Preserve even an unexpected transient signal once control passes to the process."""
+    service = budget(wait_seconds=.04)
+    request = Request(kind="run_test", key="one")
+    attempts = []
+
+    async def started(permit):
+        """Outlive the admission timer and signal a failure after handoff."""
+        attempts.append(permit)
+        async with permit.launch(42, {}):
+            await asyncio.sleep(.08)
+            raise LaunchDeferred(Deferred(service.revision, "memory", GIB, 0))
+
+    with pytest.raises(LaunchDeferred, match="fresh sample"):
+        await Admission(service, request).run(started)
+    assert len(attempts) == 1 and not service.bookings
+    assert service.recent[0].process_id == 42
+
+
+@pytest.mark.anyio
+async def test_resource_timeout_during_launch_preparation():
+    """Bound preparation by the same deadline without leaking reservations on cancellation."""
+    service = budget(wait_seconds=.04)
+    request = Request(kind="run_test", key="test")
+    attempts = []
+
+    async def prepare(permit):
+        """Hold an unclaimed booking until the admission timer expires."""
+        attempts.append(permit)
+        await asyncio.Event().wait()
+
+    with pytest.raises(ResourceError, match="timed out.*No process started"):
+        await Admission(service, request).run(prepare)
+    assert len(attempts) == 1 and not service.bookings and not service.recent
 
 
 def test_only_complete_matching_peaks_raise_worker_estimates():
