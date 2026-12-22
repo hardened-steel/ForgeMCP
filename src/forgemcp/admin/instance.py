@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 from forgemcp.local_ipc import IpcConnection, IpcError, connect
 from forgemcp.process.errors import ProcessError
 
-from .history import MemoryHistory, ToolCall, bridge_request_id, call_source
+from .history import MemoryHistory, ToolCall, bridge_request_id, call_source, snapshot_catalog
 
 
 class RpcResponse(BaseModel):
@@ -344,18 +344,7 @@ class InstanceAgent:
     ) -> Any:
         """Delegate the small administration surface to existing SDK client operations."""
         if method == "snapshot":
-            tools, resources, templates = await asyncio.gather(
-                client.list_tools(),
-                client.list_resources(),
-                client.list_resource_templates(),
-            )
-            return {
-                "tools": [tool for tool in tools.tools if not tool.name.startswith("debugger_")],
-                "resources": resources.resources,
-                "resource_templates": templates.resource_templates,
-                "history": self.history.list_calls(),
-                "state": await self.read_state(),
-            }
+            return await self.snapshot(client)
         if method == "tools/list":
             tools = await client.list_tools()
             return tools.model_copy(
@@ -400,7 +389,10 @@ class InstanceAgent:
                 )
             return await client.call_tool(name, arguments)
         if method == "history/list":
-            return {"calls": self.history.list_calls()}
+            return {
+                "calls": self.history.list_calls(),
+                "resource_history": self.history.list_accesses(),
+            }
         if method == "calls/get":
             call = self.history.get_call(params["id"])
             if call is None:
@@ -426,6 +418,26 @@ class InstanceAgent:
             entry[1].set_result(ElicitResult.model_validate(params["result"]))
             return {"accepted": True}
         raise MCPError(code=-32601, message="Unknown instance method.")
+
+    async def snapshot(self, client: Client) -> dict[str, Any]:
+        """Refresh the panel without letting its own catalog reads invalidate the snapshot."""
+        token = snapshot_catalog.set(True)
+        try:
+            tools, resources, templates = await asyncio.gather(
+                client.list_tools(),
+                client.list_resources(),
+                client.list_resource_templates(),
+            )
+        finally:
+            snapshot_catalog.reset(token)
+        return {
+            "tools": [tool for tool in tools.tools if not tool.name.startswith("debugger_")],
+            "resources": resources.resources,
+            "resource_templates": templates.resource_templates,
+            "history": self.history.list_calls(),
+            "resource_history": self.history.list_accesses(),
+            "state": await self.read_state(),
+        }
 
     async def read_state(self) -> dict[str, Any]:
         """Read the composition root's lightweight snapshot without running MCP tools."""

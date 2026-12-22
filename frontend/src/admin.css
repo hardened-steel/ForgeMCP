@@ -56,6 +56,7 @@
 .admin-call-time { color: var(--fm-muted); font-size: 10px; align-self: center; }
 .admin-call-preview { color: var(--fm-muted); grid-column: 1 / -1; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .admin-call-source { color: var(--fm-muted); font-size: 10px; }
+.admin-call-kind { color: var(--fm-accent); font-size: 10px; justify-self: end; }
 .admin-state { color: var(--fm-muted); overflow-wrap: anywhere; padding: 2px 7px; border: 1px solid currentColor; border-radius: 20px; font-size: 11px; width: fit-content; }
 .admin-state[data-state="running"], .admin-state[data-state="queued"], .admin-state[data-state="cancelled"] { color: var(--fm-warning); }
 .admin-state[data-state="failed"], .admin-state[data-state="error"], .admin-state[data-state="interrupted"] { color: var(--fm-error); }

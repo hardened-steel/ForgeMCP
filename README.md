@@ -174,6 +174,10 @@ Each instance tab offers:
 
 - tool-call history from both MCP clients and the browser, with original arguments,
   results, progress, timestamps, and errors;
+- **Activity** filters for **Tools**, **Resources** and **Skills**. The latest 500
+  resource and Skills requests include catalog lookups, directory listings and
+  file reads. Select an entry to see its MCP method, URI path, source, timing,
+  status and any MCP error code. This history omits query strings and file contents.
 - the original MCP App widget, text fallback, and complete JSON result;
 - tool schemas, static resources, resource templates, and resource reading;
 - startup settings, process status, discovered toolsets, CMake configurations,
@@ -199,6 +203,12 @@ admin bridge even when their names are submitted directly. They remain available
 to MCP clients; completed MCP results can still be reviewed in history.
 The panel can cancel its own running commands; calls initiated by an MCP client
 remain owned by that client.
+
+The **Skills** filter includes `skill://` reads from clients that use ordinary
+MCP resources. A `skills/get` request retrieves a manifest. Look for a separate
+`resources/read` request to see which skill files the client fetched. The
+panel excludes its automatic catalog refreshes. Opening an activity entry for
+a resource or skill does not fetch it again.
 
 The panel listens on `127.0.0.1`, preferring port 8765 and choosing a free port when
 that port is unavailable. Widgets use a second loopback port for their isolated
