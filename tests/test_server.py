@@ -4,7 +4,9 @@ import asyncio
 import base64
 import inspect
 import json
+import logging
 from pathlib import Path
+import sys
 from urllib.parse import quote, urlencode
 
 import pytest
@@ -16,7 +18,7 @@ from mcp.types import INVALID_PARAMS, ElicitResult, ResourceTemplateReference
 from mcp.shared.exceptions import MCPError
 from pydantic import ValidationError
 
-from forgemcp.server import argument_parser, create_server
+from forgemcp.server import ServerRuntime, argument_parser, create_server, main
 from forgemcp.cmake.service import CMakeService
 from forgemcp.clangd.service import ClangdService
 from forgemcp.process.service import ProcessService
@@ -118,6 +120,49 @@ def isolate_host_discovery(monkeypatch):
         return ()
 
     monkeypatch.setattr(visual_studio, "discover", discover)
+
+
+def test_embedded_server_leaves_logging_to_host(cpp_acceptance_project, monkeypatch):
+    """Constructing an SDK server must not install a terminal formatter."""
+    root = logging.getLogger()
+    monkeypatch.setattr(root, "handlers", [])
+    create_server(cpp_acceptance_project)
+    assert not root.handlers
+
+
+@pytest.mark.parametrize("admin", [True, False])
+def test_cli_logging(cpp_acceptance_project, monkeypatch, capsys, caplog, admin):
+    """Write plain stderr lines and retain only this CLI's ForgeMCP records for admin."""
+    package = logging.getLogger("forgemcp")
+    original = list(package.handlers)
+    message = "Startup CMake configuration finished: 2 executions, 0 failures."
+    arguments = ["forgemcp", "--workspace", str(cpp_acceptance_project)]
+    if not admin:
+        arguments.append("--no-admin")
+
+    async def capture(runtime, **options):
+        """Check startup log capture before opening any real transports."""
+        assert options["admin"] is admin
+        logging.getLogger("forgemcp.server").info(message)
+        logging.getLogger("mcp").warning("Unrelated SDK warning")
+        entries = (await runtime.state_snapshot())["logs"]
+        if admin:
+            assert len(entries) == 1
+            assert entries[0]["message"] == message
+            assert entries[0]["logger"] == "forgemcp.server"
+            assert entries[0]["level"] == "INFO"
+        else:
+            assert not entries
+
+    monkeypatch.setattr(sys, "argv", arguments)
+    monkeypatch.setattr(ServerRuntime, "run_stdio", capture)
+    monkeypatch.setattr(logging.getLogger(), "handlers", [])
+    with caplog.at_level(logging.WARNING):
+        main()
+    assert package.handlers == original
+    output = capsys.readouterr()
+    assert not output.out
+    assert output.err == f"INFO {message}\nWARNING Unrelated SDK warning\n"
 
 
 @pytest.mark.anyio

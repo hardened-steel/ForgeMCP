@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import logging
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 from mcp import Client
 from mcp.server import MCPServer
@@ -22,7 +24,7 @@ from mcp.types import (
 from pydantic import BaseModel
 import pytest
 
-from forgemcp.admin.history import CallProgress, MemoryHistory, ToolCall
+from forgemcp.admin.history import CallProgress, MemoryHistory, ServerLog, ToolCall
 from forgemcp.admin.instance import ElicitationPrompt, InstanceAgent, RpcResponse
 
 
@@ -44,8 +46,8 @@ def anyio_backend():
     return "asyncio"
 
 
-@pytest.fixture
-def agent():
+@pytest.fixture(name="agent")
+def instance_agent():
     """Compose only the SDK object and journal needed by the IPC serializer."""
     async def unexpected_bootstrap() -> None:
         """Fail if a serialization test accidentally tries to launch a Hub."""
@@ -59,6 +61,40 @@ def agent():
         ensure_hub=unexpected_bootstrap,
         ipc_name="unused-wire-test",
     )
+
+
+@pytest.mark.anyio
+async def test_admin_log_omits_bootstrap_token(agent, caplog):
+    """Announce only the public address when the Hub acknowledges registration."""
+    connection = AsyncMock()
+    connection.receive.side_effect = [
+        b'{"type":"registered","hub_id":"test","url":"http://127.0.0.1:8765/#token=private"}',
+        None,
+    ]
+    with caplog.at_level(logging.INFO, logger="forgemcp.admin.instance"):
+        await agent.serve_connection(connection, Client(agent.mcp))
+    assert "ForgeMCP admin: http://127.0.0.1:8765/ (forgemcp --open-admin)" in caplog.text
+    assert "private" not in caplog.text
+
+
+def test_server_log_window():
+    """Retain bounded, ordered display fields without copying private record metadata."""
+    journal = ServerLog()
+    source = logging.Logger("forgemcp.process.service")
+    source.addHandler(journal)
+    source.debug("Debug details")
+    assert not journal.snapshot()
+    for index in range(journal.LIMIT + 1):
+        source.info("Process %d finished", index, extra={"private": "secret"})
+    entries = journal.snapshot()
+    assert len(entries) == journal.LIMIT
+    assert entries[0]["message"] == "Process 1 finished"
+    assert entries[-1]["message"] == f"Process {journal.LIMIT} finished"
+    assert datetime.fromisoformat(entries[0]["timestamp"]).tzinfo == timezone.utc
+    assert "secret" not in json.dumps(entries)
+    source.warning("x" * 2048)
+    assert len(journal.snapshot()[-1]["message"]) == 1024
+    assert entries[0]["message"] == "Process 1 finished"
 
 
 async def captured_payload(agent: InstanceAgent, message: BaseModel) -> dict[str, Any]:

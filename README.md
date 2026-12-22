@@ -141,7 +141,9 @@ directory:
 In VS Code, the `ForgeMCP: server` launch configuration is the one-button path: it
 builds the wheel first and then starts the server for this repository.
 
-All MCP traffic uses stdout. Operational logs must go to stderr.
+All MCP traffic uses stdout. The CLI writes operational messages to stderr as
+plain lines such as `INFO Process 0 finished with return code 0`. Clients reading
+stderr in chunks may still split or combine lines.
 
 ## Local admin panel
 
@@ -169,6 +171,9 @@ Each instance tab offers:
 - tool schemas, static resources, resource templates, and resource reading;
 - startup settings, process status, discovered toolsets, CMake configurations,
   and retained clangd sessions;
+- a **Logs** tab with the latest 500 ForgeMCP messages at INFO or higher,
+  including startup events. Filter by level, logger or message and use
+  **Download JSON** to save matching entries in chronological order;
 - browser responses to SDK elicitation requests, including external-file read
   confirmation for commands initiated from the panel.
 
@@ -196,7 +201,8 @@ automatically; read the instance history after reconnecting before repeating one
 History and linked widget result resources live only in the server's memory.
 Stopping that server loses its history; there is no database or disk archive.
 Process transcripts retain their existing in-memory lifecycle and are not copied
-into a separate admin log.
+into the Logs tab. Use `process_get` for command output. The live log is cleared
+when the server exits.
 
 Use these operator options when needed:
 

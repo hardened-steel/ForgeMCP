@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 import inspect
 import json
-import sys
+import logging
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -189,10 +189,9 @@ class InstanceAgent:
         self.hub_id = hub_id
         if url != self.hub_url:
             self.hub_url = url
-            print(
-                f"ForgeMCP admin: {url.split('#', 1)[0]} (forgemcp --open-admin)",
-                file=sys.stderr,
-                flush=True,
+            logging.getLogger(__name__).info(
+                "ForgeMCP admin: %s (forgemcp --open-admin)",
+                url.split("#", 1)[0],
             )
         history_updates = asyncio.create_task(self.watch_history(connection))
         input_updates = asyncio.create_task(self.watch_elicitations(connection))
