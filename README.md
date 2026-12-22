@@ -66,6 +66,13 @@ including a fenced JSON block. This supports older JSON tool responses; current
 plain-text responses alone cannot restore the structured result. Linked result
 resources still disappear when the server restarts.
 
+If a widget reports a failed resource, open **Resources** to see which link
+failed and why. A failed `resources/read` shows the MCP code when available
+and whether the host advertised `serverResources`. To compare hosts, open
+the same invocation in the [local admin panel](#local-admin-panel) while the
+original server is running. A failed preview leaves a completed file change
+in place. Do not repeat the change to reload its preview.
+
 ForgeMCP can directly run an explicitly selected test executable inside the
 project or storage root; it does not expose shell commands or external executable
 paths over MCP. Feature services use

@@ -988,6 +988,14 @@ compatibility path for retained JSON responses; current plain-text fallbacks do
 not carry enough data for recovery, and volatile linked resources remain unavailable
 after their owning server restarts.
 
+Widgets distinguish a failed Apps handshake from missing structured data.
+For linked results the bridge attempts each validated read even if the host
+omitted `serverResources`. On failure the Resources view identifies the provider
+and distinguishes link validation, MCP request errors, response shape, JSON
+decoding and provider validation. The bridge passes only locally written error
+descriptions and numeric MCP codes to the view. Host exception text and response
+payloads stay out of diagnostics. Other resources can still finish independently.
+
 Use the existing renderer for new results that fit these two forms. If a future
 feature needs a specialized view, reuse `widget.css` and the shared controls and
 formatters; add only its actual presentation needs. Do not copy a stylesheet into a

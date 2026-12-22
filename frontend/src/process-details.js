@@ -1,6 +1,7 @@
 import { App, PostMessageTransport, applyDocumentTheme, applyHostFonts, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { timestamp } from "./shared/presentation.js";
 import { restoreStructuredContent } from "./shared/tool-result.js";
+import { hostFailure, missingResult } from "./shared/host-diagnostics.js";
 import { processStatus } from "./process-status.js";
 import "./shared/widget.css";
 import "./process.css";
@@ -174,7 +175,7 @@ app.addEventListener("toolinput", () => { details = undefined; render(); footer.
 app.addEventListener("toolresult", (message) => {
   const result = restoreStructuredContent(message);
   if (result?.isError || !result?.structuredContent) {
-    footer.textContent = "Process result unavailable.";
+    footer.textContent = result?.isError ? "The process tool returned an error." : missingResult;
     return;
   }
   details = result.structuredContent;
@@ -186,5 +187,7 @@ app.addEventListener("hostcontextchanged", contextChanged);
 app.onteardown = async () => { details = undefined; return {}; };
 try {
   await app.connect(new PostMessageTransport());
-  contextChanged(app.getHostContext());
-} catch { footer.textContent = "Unable to connect to the host."; }
+} catch (error) {
+  footer.textContent = `Unable to connect to the host. ${hostFailure("ui/initialize", error)}`;
+}
+contextChanged(app.getHostContext());
