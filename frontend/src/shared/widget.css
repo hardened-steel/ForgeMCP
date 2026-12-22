@@ -76,6 +76,7 @@ body { margin: 0; background: transparent; }
 .fm-footer { justify-content: space-between; padding: 4px 10px; border-top: 1px solid var(--fm-border); background: var(--fm-bar); color: var(--fm-muted); font-size: 11px; }
 .fm-feedback { overflow-wrap: anywhere; }
 .fm-empty { padding: 16px 0; color: var(--fm-muted); overflow-wrap: anywhere; white-space: pre-wrap; }
+.fm-resource-error { margin: 6px 0; padding: 4px 8px; border-left: 2px solid currentColor; color: var(--fm-error); overflow-wrap: anywhere; }
 .fm-items { white-space: normal; }
 .fm-item { white-space: pre-wrap; overflow-wrap: anywhere; }
 .fm-nested { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin: 0; }

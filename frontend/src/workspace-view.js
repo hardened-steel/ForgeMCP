@@ -129,10 +129,10 @@ function searchView(doc, data, query, width, loaded) {
   if (!groups.size) matches.append(node("p", "fm-empty", "No matching lines."));
   const paths = (loaded.skipped_files?.skipped_files ?? []).filter((path) => path.toLocaleLowerCase().includes(query));
   for (const path of paths) skipped.append(node("div", "fm-skipped-path", path));
-  if (!paths.length) skipped.append(node("p", "fm-empty", data.skipped_files_count === 0
-    ? "No skipped files." : loaded.skipped_filesState === "error"
-      ? "Skipped-file resource could not be loaded." : loaded.skipped_filesState === "ready"
-        ? "No skipped files match the filter." : "Loading skipped files…"));
+  if (loaded.errors?.skipped_files) skipped.append(node("p", "fm-resource-error", loaded.errors.skipped_files));
+  else if (!paths.length) skipped.append(node("p", "fm-empty", data.skipped_files_count === 0
+    ? "No skipped files." : loaded.skipped_files
+      ? "No skipped files match the filter." : "Loading skipped files…"));
   if (data.matches_truncated) matches.prepend(node("p", "fm-empty",
     `Showing ${data.matches.length} of ${data.matches_count} matching lines (matches_truncated=true). Narrow the search or increase max_matches.`));
   view.append(tabs, matches, skipped);
@@ -232,9 +232,10 @@ export function workspacePresentation(data, loaded = {}) {
     : data.action === "deleted" ? "workspace_delete"
     : ["created", "already_exists"].includes(data.action) ? "workspace_mkdir" : "Workspace result";
   const resourceFields = resources(data);
-  const analysis = data.resources?.clangd ? {
-    analysis: loaded.clangd?.files ?? (loaded.clangdState === "error"
-      ? "Clangd resource could not be loaded. The file operation succeeded." : "Loading clangd analysis…"),
+  const analysis = loaded.errors?.clangd ? {
+    analysis: `Clangd analysis unavailable. The file operation succeeded. ${loaded.errors.clangd}`,
+  } : data.resources?.clangd ? {
+    analysis: loaded.clangd?.files ?? "Loading clangd analysis…",
   } : {};
   const hidden = [...resourceFields];
   if (toolName === "workspace_read_file") hidden.push("start_line");
@@ -261,8 +262,8 @@ export function workspacePresentation(data, loaded = {}) {
   if (["workspace_read_file", "workspace_write_file", "workspace_edit_file"].includes(toolName)) {
     const display = without(data, hidden);
     if (toolName !== "workspace_read_file") {
-      display.diff = loaded.diff ?? (loaded.diffState === "error" ? "Diff could not be loaded. The file operation succeeded."
-        : loaded.diffState === "ready" || !data.resources?.diff ? "No diff available." : "Loading diff…");
+      display.diff = loaded.diff ?? (loaded.errors?.diff ? `Diff unavailable. The file operation succeeded. ${loaded.errors.diff}`
+        : !data.resources?.diff ? "No diff available." : "Loading diff…");
       if (toolName === "workspace_edit_file" && loaded.diff) {
         const range = (start, count) => count === 1 ? String(start) : `${start}–${start + count - 1}`;
         display.replacements = loaded.diff.changes.map((change) => [
@@ -272,14 +273,16 @@ export function workspacePresentation(data, loaded = {}) {
       }
     }
     // Source diagnostics belong to their ranges, not a duplicate list below the file.
-    if (loaded.clangdState === "error") display.analysis = analysis.analysis;
+    if (loaded.errors?.clangd) display.analysis = analysis.analysis;
     return {
       toolName, summary: data, records: null, resourceFields, viewData: display,
       fieldFilter: false, filterPlaceholder: "Search lines",
       unlabeledFields: ["text", "diff"],
     };
   }
-  return { toolName, summary: data, records: null, resourceFields, viewData: without(data, hidden) };
+  const viewData = without(data, hidden);
+  if (loaded.errors?.clangd) viewData.analysis = analysis.analysis;
+  return { toolName, summary: data, records: null, resourceFields, viewData };
 }
 
 export function workspaceValue(value, key, record, { doc, valueNode, resources: loaded = {}, query = "", signal }) {

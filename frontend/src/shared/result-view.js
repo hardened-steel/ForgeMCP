@@ -1,5 +1,6 @@
 import { copyText, isObject, jsonTokens, statusTone, timestamp } from "./presentation.js";
 import { createCopyIcon } from "./copy-icon.js";
+import { missingResult } from "./host-diagnostics.js";
 
 /** Shared local-only view of one result. The App/transport is deliberately not passed here. */
 export function createResultView(root, { toolName, describe, renderValue }) {
@@ -19,7 +20,7 @@ export function createResultView(root, { toolName, describe, renderValue }) {
   const icon = () => createCopyIcon(doc);
   let raw;
   let presentation;
-  let resourceData = {};
+  let resourceData = { errors: {} };
   let mode = "fields";
   let generation = 0;
   let disposed = false;
@@ -40,6 +41,7 @@ export function createResultView(root, { toolName, describe, renderValue }) {
   views.setAttribute("aria-label", "Result view");
   const fieldsButton = button("[ Fields ]");
   const resourcesButton = button("[ Resources ]");
+  resourcesButton.setAttribute("aria-live", "polite");
   const jsonButton = button("[ JSON ]");
   const copyAll = button(undefined, "fm-copy-all");
   copyAll.setAttribute("aria-label", "Copy entire result");
@@ -260,8 +262,12 @@ export function createResultView(root, { toolName, describe, renderValue }) {
       return;
     }
     if (mode === "resources") {
+      for (const [name, reason] of Object.entries(resourceData.errors)) {
+        content.append(element("p", "fm-resource-error", `${name} — ${reason}`));
+      }
       content.append(fields(Object.fromEntries((presentation.resourceFields ?? []).map((key) => [key, raw[key]]))));
       for (const name of Object.keys(raw.resources ?? {})) {
+        if (!["diff", "clangd", "skipped_files"].includes(name) || resourceData.errors[name]) continue;
         const resource = resourceData[name];
         if (resource) {
           const heading = element("h2", "fm-record-heading", name);
@@ -272,8 +278,8 @@ export function createResultView(root, { toolName, describe, renderValue }) {
           copyResource.addEventListener("click", () => { void copy(JSON.stringify(resource, null, 2)); });
           heading.append(copyResource);
           content.append(heading, json);
-        } else if (["diff", "clangd", "skipped_files"].includes(name)) {
-          content.append(element("p", "fm-empty", `${name}: ${resourceData[`${name}State`] === "error" ? "Resource could not be loaded." : "Loading resource…"}`));
+        } else {
+          content.append(element("p", "fm-empty", `${name} — Loading resource…`));
         }
       }
       count.textContent = "Linked result resources";
@@ -332,7 +338,8 @@ export function createResultView(root, { toolName, describe, renderValue }) {
     root.classList.remove("fm-minimal");
     raw = undefined;
     presentation = undefined;
-    resourceData = {};
+    resourceData = { errors: {} };
+    resourcesButton.textContent = "[ Resources ]";
     manualCopy = "";
     search.value = "";
     categories.replaceChildren();
@@ -348,7 +355,7 @@ export function createResultView(root, { toolName, describe, renderValue }) {
     clear("");
     if (!result || result.structuredContent == null || result.isError) {
       const texts = (result?.content ?? []).filter((item) => item.type === "text").map((item) => item.text);
-      const message = result?.isError ? "Tool returned an error." : "No structured result was provided.";
+      const message = result?.isError ? "Tool returned an error." : missingResult;
       content.append(element("p", "fm-empty", message));
       for (const text of texts) content.append(element("pre", "fm-json", text));
       feedback.textContent = message;
@@ -404,9 +411,14 @@ export function createResultView(root, { toolName, describe, renderValue }) {
   clear("Waiting for tool result…");
   return {
     receive,
-    setResources: (resources) => {
+    setResource: (name, { value, error }) => {
       if (disposed || raw === undefined || !presentation) return;
-      resourceData = { ...resourceData, ...resources };
+      if (error) {
+        resourceData.errors[name] = error;
+        resourcesButton.textContent = `[ Resources · ${Object.keys(resourceData.errors).length} failed ]`;
+      } else {
+        resourceData[name] = value;
+      }
       presentation = describe(raw, resourceData);
       lifetime.abort();
       lifetime = new win.AbortController();
@@ -416,7 +428,7 @@ export function createResultView(root, { toolName, describe, renderValue }) {
     },
     pending: () => { if (!disposed) clear("Waiting for tool result…"); },
     cancelled: () => { if (!disposed) clear("Tool invocation cancelled."); },
-    unavailable: () => { if (!disposed) clear("Unable to connect to the host."); },
+    unavailable: (reason) => { if (!disposed) clear(`Unable to connect to the host. ${reason}`); },
     dispose: () => { disposed = true; observer?.disconnect(); clear(""); root.replaceChildren(); },
   };
 }
