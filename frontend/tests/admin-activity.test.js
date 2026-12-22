@@ -1,35 +1,17 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { JSDOM } from "jsdom";
 
-test("Activity filters both journals and inspects resource metadata locally", async (t) => {
+/** Start an isolated admin panel with a local snapshot and recorded API requests. */
+async function openActivity(t, snapshot) {
   const { window } = new JSDOM('<main id="admin"></main>', { url: "http://localhost/" });
   const { document } = window;
-  const imports = registerHooks({
-    load(url, context, next) {
-      if (url.endsWith(".css")) return { format: "module", source: "", shortCircuit: true };
-      return next(url, context);
-    },
-  });
-  t.after(() => { imports.deregister(); window.close(); });
+  t.after(() => window.close());
   const instance = { id: "local", connected: true };
-  const snapshot = {
-    instance,
-    history: [
-      { id: "tool", tool_name: "workspace_list", status: "running", started_at: "2026-01-01T10:01:00Z" },
-    ],
-    resource_history: [
-      { id: "list", kind: "resource", method: "resources/list", status: "completed", started_at: "2026-01-01T10:00:00Z" },
-      { id: "get", kind: "skill", method: "skills/get", status: "failed", error_code: -32602,
-        uri: "skill://missing/SKILL.md", started_at: "2026-01-01T10:02:00Z" },
-      { id: "read", kind: "skill", method: "resources/read", status: "completed",
-        uri: "skill://example/SKILL.md", started_at: "2026-01-01T10:03:00Z" },
-    ],
-  };
+  snapshot.instance = instance;
   const responses = {
-    "/api/session": {},
+    "/api/session": { sandbox_origin: "http://localhost:8766" },
     "/api/instances": { instances: [instance] },
     "/api/instances/local/snapshot": snapshot,
     "/api/instances/local/elicitations": { requests: [] },
@@ -37,6 +19,9 @@ test("Activity filters both journals and inspects resource metadata locally", as
   const requests = [];
   t.mock.method(globalThis, "fetch", async (path) => {
     requests.push(path);
+    if (path.startsWith("/api/instances/local/resources?")) {
+      return Response.json({ error: "Instance disconnected" }, { status: 503 });
+    }
     return Response.json(responses[path]);
   });
   const globals = {
@@ -52,12 +37,29 @@ test("Activity filters both journals and inspects resource metadata locally", as
       else delete globalThis[name];
     });
   }
-  await import("../src/admin.js");
+  await import(`../src/admin.js?test=${encodeURIComponent(t.name)}`);
   await setImmediate();
   const rows = () => [...document.querySelectorAll(".admin-call-name")].map((item) => item.textContent);
   const detail = () => document.querySelector(".admin-detail").textContent;
   const click = (name) => [...document.querySelectorAll("button")]
     .find((item) => item.textContent === name).click();
+  return { window, document, rows, detail, click, requests, responses };
+}
+
+test("Activity filters both journals and inspects resource metadata locally", async (t) => {
+  const snapshot = {
+    history: [
+      { id: "tool", tool_name: "workspace_list", status: "running", started_at: "2026-01-01T10:01:00Z" },
+    ],
+    resource_history: [
+      { id: "list", kind: "resource", method: "resources/list", status: "completed", started_at: "2026-01-01T10:00:00Z" },
+      { id: "get", kind: "skill", method: "skills/get", status: "failed", error_code: -32602,
+        uri: "skill://missing/SKILL.md", started_at: "2026-01-01T10:02:00Z" },
+      { id: "read", kind: "skill", method: "resources/read", status: "completed",
+        uri: "skill://example/SKILL.md", started_at: "2026-01-01T10:03:00Z" },
+    ],
+  };
+  const { window, document, rows, detail, click, requests, responses } = await openActivity(t, snapshot);
   assert.deepEqual(rows(), ["resources/read", "skills/get", "workspace_list", "resources/list"]);
   assert.match(detail(), /skill:\/\/example\/SKILL.md/);
   click("Skills");
@@ -90,4 +92,29 @@ test("Activity filters both journals and inspects resource metadata locally", as
   await setImmediate();
   assert.match(detail(), /resources\/templates\/list/);
   assert.ok(requests.every((path) => path in responses));
+});
+
+test("Activity retries a failed preview request only on explicit reselection", async (t) => {
+  const call = {
+    id: "tool", tool_name: "workspace_list", status: "completed",
+    started_at: "2026-01-01T10:01:00Z", result: { content: [] },
+  };
+  const uri = "ui://forgemcp/workspace.html";
+  const { document, detail, click, requests, responses } = await openActivity(t, {
+    history: [call],
+    tools: [{ name: call.tool_name, _meta: { ui: { resourceUri: uri } } }],
+  });
+  const resource = `/api/instances/local/resources?${new URLSearchParams({ uri })}`;
+  const reads = () => requests.filter((path) => path === resource).length;
+  assert.match(detail(), /Instance disconnected/);
+  assert.equal(reads(), 1);
+  click("Refresh");
+  await setImmediate();
+  assert.equal(reads(), 1);
+
+  responses["/api/instances/local/calls/tool"] = call;
+  document.querySelector(".admin-call").click();
+  await setImmediate();
+  assert.equal(reads(), 2);
+  assert.ok(requests.every((path) => path === resource || path in responses));
 });

@@ -4,9 +4,6 @@ import { createSchemaForm } from "./admin-form.js";
 import { createResourceView } from "./admin-resource.js";
 import { element, fillOnOpen } from "./admin-dom.js";
 import { resourceMonitor } from "./admin-resource-monitor.js";
-import "./shared/widget.css";
-import "./admin.css";
-import "./admin-resource-monitor.css";
 
 /** Build the local admin shell without interpreting server-controlled text as HTML. */
 const root = document.getElementById("admin");
@@ -23,6 +20,7 @@ let refreshGeneration = 0;
 let widgetGeneration = 0;
 let widget = null;
 let widgetAbort = null;
+let widgetLoadFailed = false;
 let detailKey = null;
 let refreshTimer = null;
 let events = null;
@@ -151,6 +149,7 @@ function instancePath(suffix = "", id = state.instanceId) {
 /** Invalidate pending widget requests and tear down its original invocation. */
 function clearWidget() {
   widgetGeneration++;
+  widgetLoadFailed = false;
   widgetAbort?.abort();
   widgetAbort = null;
   const previous = widget;
@@ -423,6 +422,8 @@ function renderHistoryList() {
 /** Only tools have an instance-scoped call endpoint. */
 async function selectCall(entry) {
   const { id } = entry;
+  // Retry a failed preview on reselection, never during a snapshot refresh.
+  if (id === state.callId && widgetLoadFailed) detailKey = null;
   state.callId = id;
   renderHistoryList();
   if (entry.method) return;
@@ -580,6 +581,7 @@ async function showWidget(container, tool, call) {
     widget = mounted;
   } catch (error) {
     if (generation !== widgetGeneration || abort.signal.aborted) return;
+    widgetLoadFailed = true;
     waiting.remove();
     container.append(element("p", "admin-error", `Widget unavailable: ${error.message}`));
     renderTextResult(container, call);
