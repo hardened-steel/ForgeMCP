@@ -25,6 +25,81 @@ from forgemcp.workspace.path import WorkspacePath
 
 
 @pytest.mark.anyio
+async def test_diff_shares_reads_but_excludes_changes_between_commands(git_project, monkeypatch):
+    """Keep raw metadata and patch consistent while other reads use independent processes."""
+    runtime = git_project.runtime()
+    command = runtime.git.command
+    ready = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def hold_diff(arguments, **kwargs):
+        """Pause the first diff after Git returns metadata and before requesting the patch."""
+        result = await command(arguments, **kwargs)
+        if arguments[0] == "diff" and "--raw" in arguments:
+            ready.set()
+            await resume.wait()
+        return result
+
+    monkeypatch.setattr(runtime.git, "command", hold_diff)
+    async with Client(runtime.mcp) as client, asyncio.timeout(20), asyncio.TaskGroup() as group:
+        diff = group.create_task(client.call_tool("git_diff", {}))
+        await ready.wait()
+        assert (await runtime.state_snapshot())["workspace"]["busy"]
+        reads = await asyncio.gather(
+            client.call_tool("git_status", {}),
+            client.call_tool("git_stash", {"action": "list"}),
+            client.call_tool("git_log", {}),
+            client.call_tool("git_branches", {}),
+            client.call_tool("git_tags", {}),
+            client.call_tool("git_remotes", {}),
+            client.call_tool("git_conflicts", {}),
+            client.call_tool("git_blame", {"path": "README.md"}),
+            client.call_tool("git_show", {}),
+        )
+        assert not any(result.is_error for result in reads)
+        info = await client.call_tool("workspace_file_info", {"path": "README.md"})
+        assert not info.is_error
+        writer = group.create_task(
+            client.call_tool("workspace_write_file", {"path": "README.md", "text": "changed"}),
+        )
+        while not runtime.workspace.operation_lock.locked():
+            await asyncio.sleep(0)
+        assert not writer.done()
+        resume.set()
+        result = await diff
+        assert not result.is_error
+        assert result.structured_content["patch"] == ""
+        assert not (await writer).is_error
+        assert (git_project.root / "README.md").read_text() == "changed"
+        ids = [
+            data.get("diff", data)["process_ids"]
+            for data in (answer.structured_content for answer in (*reads, result))
+        ]
+        assert all(ids)
+        assert len(set().union(*ids)) == sum(map(len, ids))
+        assert not (await runtime.state_snapshot())["workspace"]["busy"]
+
+
+@pytest.mark.anyio
+async def test_stash_save_waits_for_workspace_reader(git_project):
+    """Require exclusive access for the mutating branch of the mixed stash handler."""
+    runtime = git_project.runtime()
+    path = git_project.root / "README.md"
+    original = path.read_bytes()
+    path.write_text("pending")
+    async with Client(runtime.mcp) as client, asyncio.timeout(20), asyncio.TaskGroup() as group:
+        async with runtime.workspace.read_operation():
+            save = group.create_task(client.call_tool("git_stash", {"action": "save"}))
+            while not runtime.workspace.operation_lock.locked():
+                await asyncio.sleep(0)
+            assert path.read_text() == "pending"
+            assert not save.done()
+        response = await save
+        assert not response.is_error and not response.structured_content["error"]
+        assert path.read_bytes() == original
+
+
+@pytest.mark.anyio
 async def test_captured_resources_completions_and_monitor_do_not_launch_git(git_project):
     """Serve retained commit/status data and monitor state without synthetic tool calls."""
     runtime = git_project.runtime()

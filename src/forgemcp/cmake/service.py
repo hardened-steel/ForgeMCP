@@ -6,6 +6,7 @@ import asyncio
 import tempfile
 from collections import defaultdict
 from collections.abc import AsyncGenerator, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, cast
 from urllib.parse import quote
@@ -24,6 +25,9 @@ from forgemcp.process.errors import ProcessError, ProcessStartError
 from forgemcp.process.models import ProcessTimeout
 from forgemcp.process.service import ProcessService
 from forgemcp.progress import Progress, progress
+from forgemcp.resources.admission import Admission
+from forgemcp.resources.models import Request
+from forgemcp.resources.service import Permit, ResourceService
 from forgemcp.text import tool_result
 from forgemcp.toolchain.errors import ToolchainError
 from forgemcp.toolchain.service import ToolchainService
@@ -31,6 +35,7 @@ from forgemcp.toolchain.spec import Toolset
 from forgemcp.toolchain.tools import cmake, ctest
 from forgemcp.workspace.path import WorkspacePath
 
+from .admission import build_inputs, build_runner
 from .build_tree import (
     build_path,
     clear_build_directory,
@@ -38,7 +43,7 @@ from .build_tree import (
     read_cache,
     require_configured,
 )
-from .errors import CMakeError
+from .errors import CMakeError, start_failure, validate_arguments
 from .file_api import (
     ConfigurationInputs,
     WorkspaceChange,
@@ -115,6 +120,7 @@ class CMakeService:
         protected_paths: set[Path],
         default_toolset: str = "system",
         progress_interval: float = 1.0,
+        resources: ResourceService | None = None,
     ) -> None:
         """Bind toolchains and managed roots with empty configuration and subscription state."""
         self.project_root = project_root.resolve()
@@ -122,6 +128,7 @@ class CMakeService:
         self.protected_paths = protected_paths
         self.toolchains = toolchains
         self.processes = processes
+        self.resources = resources
         self.definitions = profiles
         self.default_toolset = default_toolset
         self.progress_interval = progress_interval
@@ -476,6 +483,92 @@ class CMakeService:
             if on_progress is not None:
                 await on_progress(f"{label}: {message}")
 
+        async def configure_preset(permit: Permit | None) -> bool:
+            """Recheck the build directory under the mutation lock and reuse completed presets."""
+            previous = None
+            context = profile.compilation_context
+            if context is not None:
+                self.configurations[context.id] = context
+            key = (profile.toolset_id, preset, profile.build_directory)
+            if profile.build_directory is not None and key not in configured:
+                self.inputs[profile.build_directory].current = False
+                previous = generation(self.build_path(profile.build_directory))
+            if preset is not None and key in configured:
+                prior = configured[key]
+                result.error = prior.error
+                result.process_id = prior.process_id
+                result.compilation_database = prior.compilation_database
+                return False
+            build_directory = (
+                self.build_path(profile.build_directory)
+                if profile.build_directory is not None else None
+            )
+            settings = {}
+            if preset is None:
+                if profile.build_directory is None:
+                    raise CMakeError("Plain configure requires a build directory.")
+                settings = self.configure_definitions(definition)
+                if (build_directory / "CMakeCache.txt").exists():
+                    cache = self.require_configured(profile)
+                    if cache.get("CMAKE_GENERATOR") != profile.generator:
+                        await report_status(
+                            "Clearing build directory for generator change"
+                        )
+                        clear_build_directory(
+                            build_directory,
+                            self.project_root
+                            if profile.build_directory.area == "project"
+                            else self.storage_root,
+                            self.storage_root,
+                            self.protected_paths,
+                        )
+                        await self.publish_configurations()
+            if profile.build_directory is not None:
+                query = WorkspacePath(
+                    f"{profile.build_directory}/.cmake/api/v1/query/"
+                    "client-forgemcp"
+                )
+                prepare_queries(self.build_path(query))
+            await report_status("Starting configure")
+            command = await methods["configure"](
+                self.project_root,
+                build_directory,
+                preset=preset,
+                generator=profile.generator,
+                definitions=settings,
+                timeout=timeout,
+                on_progress=report_status,
+                **({"permit": permit} if permit else {}),
+            )
+            result.process_id = command.process_id
+            if command.return_code != 0:
+                result.error = f"CMake configure exited with {command.return_code}."
+            if command.return_code == 0 and result.build_directory is not None:
+                snapshot = read_generation(
+                    self.build_path(result.build_directory),
+                    previous,
+                    self.project_root,
+                    self.storage_root,
+                )
+                if snapshot is None:
+                    raise CMakeError(
+                        "Configure exited successfully but produced no new successful "
+                        "CMake File API generation in "
+                        f"{display_value(str(result.build_directory))}. "
+                        "The compilation context remains unconfirmed. Inspect "
+                        f"process_get(process_id={result.process_id}) and the "
+                        "build directory's .cmake/api/v1/reply metadata before "
+                        "retrying cmake_configure."
+                    )
+                self.inputs[result.build_directory] = snapshot
+                result.compilation_database = compilation_database(
+                    result.build_directory,
+                    self.build_path(result.build_directory),
+                )
+            if preset is not None:
+                configured[key] = result
+            return True
+
         for definition in definitions:
             try:
                 profile = self.resolve_profile(definition, catalogs)
@@ -501,94 +594,17 @@ class CMakeService:
                     build_directory=profile.build_directory,
                 )
                 results.append(result)
-                await self.operation_lock.acquire()
-                previous = None
                 try:
-                    context = profile.compilation_context
-                    if context is not None:
-                        self.configurations[context.id] = context
-                    key = (profile.toolset_id, preset, profile.build_directory)
-                    if profile.build_directory is not None and key not in configured:
-                        self.inputs[profile.build_directory].current = False
-                        previous = generation(self.build_path(profile.build_directory))
-                    if preset is not None and key in configured:
-                        prior = configured[key]
-                        result.error = prior.error
-                        result.process_id = prior.process_id
-                        result.compilation_database = prior.compilation_database
+                    request = Request(kind="configure", key=profile.name)
+                    if not await Admission(self.resources, request).run(
+                        configure_preset,
+                        lock=self.operation_lock,
+                    ):
                         continue
-                    build_directory = (
-                        self.build_path(profile.build_directory)
-                        if profile.build_directory is not None else None
-                    )
-                    settings = {}
-                    if preset is None:
-                        if profile.build_directory is None:
-                            raise CMakeError("Plain configure requires a build directory.")
-                        settings = self.configure_definitions(definition)
-                        if (build_directory / "CMakeCache.txt").exists():
-                            cache = self.require_configured(profile)
-                            if cache.get("CMAKE_GENERATOR") != profile.generator:
-                                await report_status(
-                                    "Clearing build directory for generator change"
-                                )
-                                clear_build_directory(
-                                    build_directory,
-                                    self.project_root
-                                    if profile.build_directory.area == "project"
-                                    else self.storage_root,
-                                    self.storage_root,
-                                    self.protected_paths,
-                                )
-                                await self.publish_configurations()
-                    if profile.build_directory is not None:
-                        query = WorkspacePath(
-                            f"{profile.build_directory}/.cmake/api/v1/query/"
-                            "client-forgemcp"
-                        )
-                        prepare_queries(self.build_path(query))
-                    await report_status("Starting configure")
-                    command = await methods["configure"](
-                        self.project_root,
-                        build_directory,
-                        preset=preset,
-                        generator=profile.generator,
-                        definitions=settings,
-                        timeout=timeout,
-                        on_progress=report_status,
-                    )
-                    result.process_id = command.process_id
-                    if command.return_code != 0:
-                        result.error = f"CMake configure exited with {command.return_code}."
-                    if command.return_code == 0 and result.build_directory is not None:
-                        snapshot = read_generation(
-                            self.build_path(result.build_directory),
-                            previous,
-                            self.project_root,
-                            self.storage_root,
-                        )
-                        if snapshot is None:
-                            raise CMakeError(
-                                "Configure exited successfully but produced no new successful "
-                                "CMake File API generation in "
-                                f"{display_value(str(result.build_directory))}. "
-                                "The compilation context remains unconfirmed. Inspect "
-                                f"process_get(process_id={result.process_id}) and the "
-                                "build directory's .cmake/api/v1/reply metadata before "
-                                "retrying cmake_configure."
-                            )
-                        self.inputs[result.build_directory] = snapshot
-                        result.compilation_database = compilation_database(
-                            result.build_directory,
-                            self.build_path(result.build_directory),
-                        )
-                    if preset is not None:
-                        configured[key] = result
                 except (CMakeError, ToolchainError, ProcessError) as error:
                     result.error = str(error)
                     result.process_id = getattr(error, "process_id", result.process_id)
                 finally:
-                    self.operation_lock.release()
                     await self.publish_configurations(refresh=result.error is None)
                 await report_status(result.error or "Completed successfully")
         return results
@@ -657,52 +673,6 @@ class CMakeService:
                 raise ToolError(str(error)) from error
             return tool_result(results, render_executions(results, "Configure"))
 
-        async def begin_build(profile: CMakeProfile) -> str | None:
-            """Check known inputs and capture the index preceding this build command."""
-            if profile.build_directory is None:
-                return None
-            self.inputs[profile.build_directory].verify(self.project_root, self.storage_root)
-            await self.publish_configurations()
-            return generation(self.build_path(profile.build_directory))
-
-        async def finish_build(
-            profile: CMakeProfile,
-            previous: str | None,
-            completed: bool,
-            result: CMakeBuildResult,
-        ) -> None:
-            """Publish build generation and always release the command lock."""
-            try:
-                context = profile.compilation_context
-                if context is not None:
-                    self.configurations[context.id] = context
-                if profile.build_directory is not None:
-                    self.inputs[profile.build_directory].verify(
-                        self.project_root,
-                        self.storage_root,
-                    )
-                    if (
-                        not completed
-                        or generation(self.build_path(profile.build_directory)) is None
-                    ):
-                        self.inputs[profile.build_directory].current = False
-                    if completed:
-                        snapshot = read_generation(
-                            self.build_path(profile.build_directory),
-                            previous,
-                            self.project_root,
-                            self.storage_root,
-                        )
-                        if snapshot is not None:
-                            self.inputs[profile.build_directory] = snapshot
-            except (CMakeError, OSError) as error:
-                if profile.build_directory is not None:
-                    self.inputs[profile.build_directory].current = False
-                result.error = result.error or str(error)
-            finally:
-                self.operation_lock.release()
-                await self.publish_configurations(refresh=completed)
-
         @apps.tool(
             resource_uri=self.BUILD_WIDGET.uri,
             icons=[icon],
@@ -737,6 +707,44 @@ class CMakeService:
                 label = profile.name if preset is None else f"{profile.name}/{preset}"
                 await report(updates, message=f"{label}: {message}")
 
+            async def prepare_build() -> Request:
+                """Revalidate the selected runner under the lock after each resource wait."""
+                runner = await build_runner(
+                    self,
+                    profile if preset is None else None,
+                    profile.toolset_id,
+                    versions,
+                )
+                return replace(request, build=runner)
+
+            async def build_preset(permit: Permit | None) -> None:
+                """Check inputs on each attempt and preserve the baseline on deferral."""
+                async with build_inputs(self, profile, result):
+                    configuration = profile.configuration
+                    result.configuration = configuration
+                    build_directory = None
+                    if preset is None:
+                        cache = self.require_configured(profile)
+                        require_configuration(cache, configuration)
+                        build_directory = self.build_path(profile.build_directory)
+                    await report_status("Starting build")
+                    command = await methods["build"](
+                        self.project_root,
+                        build_directory,
+                        preset=preset,
+                        configuration=configuration,
+                        targets=targets,
+                        parallel=parallel,
+                        timeout=timeout,
+                        on_progress=report_status,
+                        **({"permit": permit} if permit else {}),
+                    )
+                    result.completed_steps = command.completed_steps
+                    result.total_steps = command.total_steps
+                    result.process_id = command.process_id
+                    if command.return_code != 0:
+                        result.error = f"CMake build exited with {command.return_code}."
+
             for definition in definitions:
                 try:
                     profile = self.resolve_profile(definition, catalogs)
@@ -756,40 +764,17 @@ class CMakeService:
                         preset=preset,
                     )
                     results.append(result)
-                    await self.operation_lock.acquire()
-                    previous = None
-                    completed = False
                     try:
-                        previous = await begin_build(profile)
-                        configuration = profile.configuration
-                        result.configuration = configuration
-                        build_directory = None
-                        if preset is None:
-                            cache = self.require_configured(profile)
-                            require_configuration(cache, configuration)
-                            build_directory = self.build_path(profile.build_directory)
-                        await report_status("Starting build")
-                        command = await methods["build"](
-                            self.project_root,
-                            build_directory,
-                            preset=preset,
-                            configuration=configuration,
-                            targets=targets,
-                            parallel=parallel,
-                            timeout=timeout,
-                            on_progress=report_status,
+                        request = Request(kind="build", key=profile.name, parallel=parallel)
+                        versions: dict[Path, str] = {}
+                        await Admission(self.resources, request).run(
+                            build_preset,
+                            lock=self.operation_lock,
+                            prepare=prepare_build,
                         )
-                        completed = True
-                        result.completed_steps = command.completed_steps
-                        result.total_steps = command.total_steps
-                        result.process_id = command.process_id
-                        if command.return_code != 0:
-                            result.error = f"CMake build exited with {command.return_code}."
                     except (CMakeError, ToolchainError, ProcessError) as error:
                         result.error = str(error)
-                        result.process_id = getattr(error, "process_id", result.process_id)
-                    finally:
-                        await finish_build(profile, previous, completed, result)
+                        result.process_id = getattr(error, "process_id", None)
                     await report_status(result.error or "Completed successfully")
             return tool_result(results, render_executions(results, "Build"))
 
@@ -826,6 +811,21 @@ class CMakeService:
                 updates += 1
                 label = profile.name if preset is None else f"{profile.name}/{preset}"
                 await report(updates, message=f"{label}: {message}")
+
+            async def run_tests(permit: Permit | None) -> ctest.TestResult:
+                """Create the CTest command with the latest admitted worker count."""
+                return await methods["test"](
+                    self.project_root,
+                    build_directory,
+                    report_path=report_path,
+                    preset=preset,
+                    configuration=configuration,
+                    names=names,
+                    parallel=parallel,
+                    timeout=timeout,
+                    on_progress=report_status,
+                    **({"permit": permit} if permit else {}),
+                )
 
             for definition in definitions:
                 try:
@@ -869,17 +869,8 @@ class CMakeService:
                             ) as temporary:
                                 report_path = Path(temporary) / "results.xml"
                                 await report_status("Starting tests")
-                                command = await methods["test"](
-                                    self.project_root,
-                                    build_directory,
-                                    report_path=report_path,
-                                    preset=preset,
-                                    configuration=configuration,
-                                    names=names,
-                                    parallel=parallel,
-                                    timeout=timeout,
-                                    on_progress=report_status,
-                                )
+                                request = Request(kind="ctest", key=profile.name, parallel=parallel)
+                                command = await Admission(self.resources, request).run(run_tests)
                                 result.process_id = command.process_id
                                 result.tests = command.tests
                         except OSError as error:
@@ -919,12 +910,8 @@ class CMakeService:
             report = progress(ctx, interval=self.progress_interval)
             await report(0, message="Preparing test executable")
             arguments = arguments if arguments is not None else []
-            for index, value in enumerate(arguments):
-                if "\0" in value:
-                    raise ToolError(
-                        f"arguments[{index}] contains NUL. Pass literal strings without NUL."
-                    )
             try:
+                validate_arguments(arguments)
                 program, directory = execution_paths(
                     executable,
                     cwd,
@@ -945,35 +932,34 @@ class CMakeService:
             )
             updates = 1
             await report(updates, message="Starting test executable")
-            try:
+
+            async def run_test(permit: Permit | None) -> None:
+                """Hand the reservation to the direct test before reading its output."""
+                nonlocal updates
                 async with await self.processes.launch(
                     program,
                     arguments,
                     cwd=directory,
                     timeout=timeout,
+                    **({"permit": permit} if permit else {}),
                 ) as session:
                     result.process_id = session.process_id
                     await session.close_stdin()
                     async for _ in session.output():
                         updates += 1
                         await report(updates, message="Receiving test output")
-                    code = await session.wait()
-                    if code != 0:
+                    if (code := await session.wait()) != 0:
                         result.error = f"Test executable exited with {code}."
+
+            try:
+                request = Request(kind="run_test", key="test")
+                await Admission(self.resources, request).run(run_test)
             except ProcessStartError as error:
-                result.error = (
-                    f"Cannot start executable={display_value(str(executable))} "
-                    f"with cwd={display_value(str(cwd))}."
-                    + (
-                        f" {os_error_reason(error.__cause__)}."
-                        if isinstance(error.__cause__, OSError)
-                        else ""
-                    )
-                    + " Check that it is an executable program for this operating system "
-                    "and that execution is permitted."
-                )
+                result.error = start_failure(executable, cwd, error)
+                result.process_id = error.process_id
             except ProcessError as error:
                 result.error = str(error)
+                result.process_id = error.process_id or result.process_id
             await report(updates + 1, message=result.error or "Completed successfully")
             return tool_result(result, render_run_test(result))
 

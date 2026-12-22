@@ -8,6 +8,8 @@ import xml.etree.ElementTree as ET
 
 from pydantic import BaseModel, Field
 
+from forgemcp.resources.errors import LaunchDeferred
+from forgemcp.resources.service import Permit
 from forgemcp.diagnostics import os_error_reason
 from forgemcp.process.errors import ProcessError
 from forgemcp.process.models import ProcessTimeout
@@ -101,6 +103,7 @@ class Test(Protocol):
         names: Sequence[str] | None = None,
         parallel: int | None = None,
         timeout: ProcessTimeout = ProcessTimeout(total=600),
+        permit: Permit | None = None,
         on_progress: Progress | None = None,
     ) -> TestResult:
         """Run selected tests and return the process reference and parsed JUnit outcomes."""
@@ -112,6 +115,27 @@ class Methods(TypedDict):
 
     version: Callable[[], Awaitable[str]]
     test: Test
+
+
+def test_options(
+    configuration: str | None,
+    names: Sequence[str] | None,
+    parallel: int | None,
+    permit: Permit | None,
+) -> list[str]:
+    """Apply selection and the worker count from this particular admission attempt."""
+    arguments = []
+    if configuration is not None:
+        arguments.extend(("--build-config", configuration))
+    if names is not None:
+        pattern = "^(" + "|".join(re.escape(name) for name in names) + ")$"
+        arguments.extend(("--tests-regex", pattern))
+    parallel = (
+        permit.plan.initial_workers if permit and permit.plan.strategy == "fixed" else parallel
+    )
+    if parallel is not None:
+        arguments.extend(("--parallel", str(parallel)))
+    return arguments
 
 
 def create_spec(
@@ -178,6 +202,7 @@ def create_spec(
         names: Sequence[str] | None = None,
         parallel: int | None = None,
         timeout: ProcessTimeout = ProcessTimeout(total=600),
+        permit: Permit | None = None,
         on_progress: Progress | None = None,
     ) -> TestResult:
         """Run CTest with exact-name filtering and parse its JUnit outcomes and progress."""
@@ -191,13 +216,7 @@ def create_spec(
         arguments.extend(("--output-junit", str(report_path), "--output-on-failure"))
         if preset is None:
             arguments.append("--no-tests=error")
-        if configuration is not None:
-            arguments.extend(("--build-config", configuration))
-        if names is not None:
-            pattern = "^(" + "|".join(re.escape(name) for name in names) + ")$"
-            arguments.extend(("--tests-regex", pattern))
-        if parallel is not None:
-            arguments.extend(("--parallel", str(parallel)))
+        arguments.extend(test_options(configuration, names, parallel, permit))
         buffers = {"stdout": "", "stderr": ""}
 
         async def parse_progress(line: str) -> None:
@@ -217,6 +236,7 @@ def create_spec(
                 env=environment,
                 inherit_environment=inherit_environment,
                 timeout=timeout,
+                **({"permit": permit} if permit else {}),
             ) as session:
                 await session.close_stdin()
                 async for chunk in session.output():
@@ -233,10 +253,12 @@ def create_spec(
                 process_id=session.process_id,
                 tests=cases,
             )
+        except LaunchDeferred:
+            raise
         except (ProcessError, ToolParserError) as error:
             raise ToolCommandError(
                 str(error),
-                process_id=session.process_id if session is not None else None,
+                process_id=session.process_id if session is not None else error.process_id,
             ) from error
 
     methods: Methods = {"version": version, "test": test}

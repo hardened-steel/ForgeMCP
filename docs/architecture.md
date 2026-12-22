@@ -133,11 +133,12 @@ creates that dependency itself. This keeps tests local and makes application sta
 ownership visible in `server.py`.
 
 The lifetime lock coordinates service initialization and final shutdown only.
-It does not serialize tool execution. Workspace keeps its existing reentrant
-operation lock, and clangd coordinates its analysis and Workspace provider hooks
-through its own lock. CMake's operation lock serializes configure/build operations
-and the Workspace provider's before-to-after/error interval; its publication lock
-protects subscription snapshots. There is no global command queue or cross-instance
+Workspace and Git share a reader/writer protocol. Explicit clangd analysis takes
+Workspace read access before the clangd lock, within the analysis deadline.
+This keeps a mutation's parallel before hooks from acquiring CMake while a queued
+analysis holds clangd and waits for CMake. CMake's operation lock serializes
+configure/build commands and the source-change interval. Publication enqueues
+snapshots without waiting for clangd. There is no global command queue or cross-instance
 coordination of a shared source/build directory.
 
 ## Feature service contract
@@ -367,16 +368,21 @@ character comparison; unpaired added/removed lines are wholly changed. Starts ar
 one-based; a zero count denotes the next insertion position. Identical text produces
 empty changes/hunks. Failed operations publish no diff resource.
 
-Published resources remain immutable in memory until shutdown; reads never rerun
-providers. Unknown IDs/names raise ResourceNotFoundError. No resources are created
+Workspace stages saved resources privately until the provider hooks finish and
+publishes only validated links. Published resources remain immutable in memory
+until shutdown. Reads never rerun providers. Unknown IDs/names raise
+ResourceNotFoundError. No resources are created
 when no provider contributes. Persistent result storage remains deferred.
 
-Workspace serializes its MCP tool handlers, dynamic resource handlers, and path
-completion handler with one lock. The lock remains held while a handler waits for
-providers. A resource handler may call a tool handler in the same task without
-deadlocking; requests from other tasks still wait. File-info, list, find, and
-search resource handlers delegate to the corresponding tool handlers; file/raw
-mirrors directly read their managed files.
+Workspace list, find, info, read and search tools share access with file-backed
+resources, path completions and Git inspection. Readers briefly take the FIFO
+operation lock to register their task. A writer holds that lock while waiting for
+existing readers to leave, so new readers cannot overtake it. Access covers the
+entire invocation through provider completion or cleanup. Reader removal needs
+no await, including on cancellation. Resource handlers can delegate to tools
+in the same task even when a writer is waiting. Upgrading a read to a write
+is forbidden. Immutable JSON and Markdown result reads and their ID and name
+completions access only retained data and bypass the queue.
 
 Clangd registers a typed result provider alongside diff. The former extension
 contract and Workspace revision counter have been removed. Resource descriptors
@@ -543,6 +549,72 @@ CMake error index, failed configure, or interrupted command cannot confirm old
 artifacts. Profile failures do not withdraw independent build trees. Analysis
 errors explain unconfirmed/outdated inputs and direct the user to `cmake_configure`.
 
+## Resource management
+
+Optional `ResourceService` lives in `src/forgemcp/resources/`. The composition
+root selects `WindowsPlatform`, `LinuxPlatform` or the portable sampler and
+injects one shared service into CMake and clangd. Off mode omits the service.
+The first lifespan user initializes its sampler before toolchain discovery.
+Shutdown stops admission, wakes waiters and drains process sessions before
+closing the sampler. There is no separate MCP tool or background build queue.
+
+The admin runtime snapshot includes `resources` when enabled. It reports host
+telemetry, control capabilities, remaining reservations, active work and up to
+32 completed attempts by ForgeMCP process ID. It includes the operator policy,
+a bounded profile or configuration label, the requested parallel count and
+the verified runner when known. It omits endpoints, handles, environments,
+command arguments and transcripts. Observing keeps command arguments and
+eager clangd startup unchanged. Management uses the following rules.
+
+- `reserve` synchronously charges estimated tree growth and worker slots or
+  returns `Deferred`. A stale sample blocks admission and growth. Headroom is
+  bounded by available physical RAM, Windows commit and enclosing Job limits,
+  or each visible cgroup ancestor's own remaining memory. Linux PSI and memory
+  events, and Windows low-memory notifications, can reduce the budget earlier.
+  Partial RSS observations leave the full estimate reserved. Native usage
+  reduces outstanding growth. Complete native peaks from the recent history
+  can increase the next per-worker estimate for that kind of work. The
+  configured cost is the floor. Partial observations and different accounting
+  bases are excluded. CPU capacity and activity are separate metrics.
+- `resources/admission.py` handles both an initial `Deferred` and a transient
+  `LaunchDeferred` from the last budget checks before and after native group
+  preparation. The latter checks exclude the permit itself from other reserved
+  growth. Both paths release the reservation and any CMake mutation lock before
+  waiting on a revision. One monotonic deadline covers lock acquisition, runner
+  verification, preparation and retries. The last refusal survives subsequent
+  lock waits. At handoff the permit disarms the admission timer before spawn.
+  Started commands, placement errors and permanent policy failures never retry.
+- Each CMake command and direct test gets its own admission. Configure and
+  build recheck the build directory under the same lock on each attempt.
+  A deferred build preserves the last confirmed input baseline. A new plan
+  may use fewer workers. The process timeout remains independent.
+- For a plain build, the cached generator and make program must match a
+  registered tool before its version is probed. Only verified Ninja 1.13+
+  or GNU Make 4.4+ with compatible child settings get a private jobserver.
+  A Windows semaphore or Linux FIFO carries worker tokens in addition to
+  one implicit worker. A reduction stays charged until tokens return. Growth
+  uses the recovery interval, margin and original ceiling. Fixed plans pass
+  `--parallel N` to CMake or CTest. Presets and unverified tools use fixed
+  scheduling. An external jobserver requires explicit operator opt-in and
+  no caller count. Its tokens stay with the owner.
+- Tool specifications pass a single-use permit to `ProcessService.launch`.
+  Unused reservations unwind on scope exit. A process owns its native group,
+  worker pool and reservation through stream cleanup and final accounting.
+  Windows assigns a suspended child to an owned Job Object before resuming
+  its primary thread. Linux optionally creates a private leaf in an operator
+  delegated cgroup v2 subtree. An isolated Python launcher waits on an
+  inherited pipe until membership is verified, then replaces itself using
+  `exec`. Neither mechanism guarantees placement from process creation.
+  A policy requesting `require_from_creation` is rejected.
+- Windows supports tree and process commit limits, CPU cap, weight or range,
+  affinity, priority, process count, threshold notifications and an optional
+  root EcoQoS hint. Linux supports memory high/max, swap, OOM grouping, task
+  count, CPU quota, weight and cpuset, root niceness, I/O weight and device
+  limits, and optional idle memory reclaim. Controls depend on OS support,
+  parent restrictions and delegation. Required controls are checked before
+  target execution. Optional unavailable containment can fall back to sampled
+  process trees. Sampling alone cannot guarantee tree isolation or prevent OOM.
+
 ## External process execution
 
 `ProcessService` is the only module that calls `asyncio.create_subprocess_exec`.
@@ -686,6 +758,9 @@ check exit status before returning a parsed version string. `cl`, `link`, and
 `cppvsdbg` currently have empty method dictionaries. LLDB-DAP additionally exposes
 its typed connection context manager, preserving the existing ToolSpec containers.
 
+Tool and resource detail requests share four concurrent version probe slots per
+service. Each request owns its probe tasks and joins them on cancellation.
+Progress counts completions. Results and warnings follow toolset order.
 Only MCP detail handlers call `methods["version"]()` when available. Versions are not
 cached: each details request obtains fresh values; unsupported, failed, or unrecognized
 versions appear as null in structured output. Pydantic response models omit toolset
@@ -777,8 +852,18 @@ documents or per-file version map between operations. Repeated requests require 
 fresh parse, and `didClose` does not release the process's whole index. Fresh file
 diagnostics do not imply that the global background index is fully up to date.
 
-`ClangdService` eagerly starts and retains one session per available context at
-initialization and when CMake publishes an available configuration. Its subscription
+With resource management off or observing, `ClangdService` eagerly starts and
+retains a session for each available context. In manage mode it maintains the
+complete catalog and opens sessions on demand. Queries run in bounded groups
+under one operation deadline. All groups of a query share an admission deadline
+for new connections. Retries cover only connection startup, leaving successful
+sessions, LSP initialization and document operations outside the retry loop.
+The analysis lock pins active sessions through
+document cleanup. Least recently used sessions yield space to later groups.
+A housekeeping task rechecks idle time and pressure under that lock and closes
+idle sessions or requests optional reclaim. A deferred explicit request names
+the configuration. Workspace providers can omit enrichment under pressure.
+The subscription
 applies CMake snapshots under the same lock used by analysis. Removed contexts close
 their sessions; a changed configuration or database fingerprint replaces only the
 affected session. Failed sessions can be recreated by the next operation.
@@ -800,8 +885,10 @@ operations; the next file analysis opens a fresh document against the current sa
 headers. Moves notify sessions without producing diagnostic/highlighting result
 resources.
 
-After read/write/edit, managed C/C++ files are analyzed across available
-configurations. Diagnostics and semantic highlighting are separately grouped and
+Reads outside the supported source extensions skip the clangd provider before
+acquiring the analysis lock or waiting for CMake. Mutations still notify clangd
+regardless of extension. After read/write/edit, managed C/C++ files are analyzed
+across available configurations. Diagnostics and semantic highlighting are separately grouped and
 saved as `ClangdResource` in Workspace under the shared invocation ID. Later edits
 never change these resources. Partial reads still analyze the complete file, then
 retain only diagnostic ranges and semantic spans intersecting the lines actually
@@ -1119,6 +1206,10 @@ without parsing localized status prose or reading external metadata with Python.
 Ambiguous pseudoref/branch collisions fail explicitly. Unfinished operations remain
 owned by Git across requests and server restarts. Commands are never replayed.
 
+Git read tools and `git_stash(action="list")` hold shared Workspace access from
+repository validation through the last command. Process IDs and progress belong
+to the invocation. The last published status and revision snapshots win when
+reads overlap. Other stash actions and all mutations take exclusive access.
 The lock order for mutations is Workspace serialization, clangd's source-change
 interval, then CMake's source-change interval. CMake finishes and releases its lock
 before clangd reconciles approved contexts. `CMakeProvider` and Git share
@@ -1251,6 +1342,20 @@ excluding SDK logs, tracebacks, record extras and subprocess transcripts.
 The Logs tab displays newest first and exports matching records in emission order.
 An IPC failure fails outstanding Hub responses; already-started instance calls
 are not automatically repeated. Their eventual result remains in instance history.
+
+The **Monitors** resource view joins each work record to its OS PID by the
+ForgeMCP process ID. Each dynamic build retains the last 64 jobserver transitions
+on its permit, starting with its initial allocation. The sampler records changes
+in target or issued count, including pending reductions and later token returns.
+The last resize failure is recorded separately with its elapsed time, requested
+target, reason code and optional native error number. It survives later successful
+resizes and final accounting without exposing an endpoint or error text.
+Elapsed times use the server monotonic clock. The final snapshot freezes the
+history before the permit is released. The browser draws a step chart and a
+numeric change log from these events, so the two-second refresh interval does
+not discard intermediate changes. Fixed and externally scheduled operations
+have no inferred worker history. Limit values are paired with per-control
+verification results, including partial enforcement and sampling-only fallback.
 
 ### HTTP and IPC surface
 
@@ -1417,14 +1522,10 @@ See [releasing.md](releasing.md) for operator commands and account setup.
 
 The likely order is:
 
-1. Refactor Workspace result providers around before/after/error notifications and
-   sequential Workspace MCP entrypoints. Move tool-specific filesystem work into
-   the decorated handlers. CMake already owns its build-tree filesystem work;
-   process launches continue through ProcessService.
-2. finish migrating backend tests for Workspace providers and clangd lifecycle;
-3. formatting, static analysis, and sanitizer parsing;
-4. extend debugger coverage to additional qualified adapters and target formats;
-5. persistent process transcripts and configurable retention limits.
+1. Finish migrating backend tests for Workspace providers and clangd lifecycle.
+2. Formatting, static analysis, and sanitizer parsing.
+3. Extend debugger coverage to additional qualified adapters and target formats.
+4. Persistent process transcripts and configurable retention limits.
 
 This ordering is guidance, not a framework contract. Add the smallest end-to-end slice
 needed by the next user-visible workflow.

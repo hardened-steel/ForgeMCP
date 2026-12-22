@@ -12,6 +12,7 @@ from mcp import Client
 from mcp.types import ResourceTemplateReference
 
 from forgemcp.process.service import ProcessService
+from forgemcp.server import create_runtime
 from forgemcp.toolchain import discovery
 from forgemcp.toolchain.errors import (
     DuplicateToolsetError,
@@ -23,7 +24,7 @@ from forgemcp.toolchain.errors import (
 from forgemcp.toolchain.loader import load_tools
 from forgemcp.toolchain.providers import system, user, visual_studio
 from forgemcp.toolchain.service import ToolchainService
-from forgemcp.toolchain.spec import ToolInfo, ToolKind, ToolSpec
+from forgemcp.toolchain.spec import ToolInfo, ToolKind, Toolset, ToolSpec
 
 
 def python_info():
@@ -426,6 +427,97 @@ def test_cli_repeated_option():
         ["LLVM 20", "clang=a", "clang++=b"],
         ["LLVM 22", "clang=c"],
     ]
+
+
+@pytest.mark.anyio
+async def test_concurrent_version_probes_keep_catalog_order_and_progress(cpp_acceptance_project):
+    """Force later tools to finish first for both the tool and the Markdown resource."""
+    runtime = create_runtime(cpp_acceptance_project, progress_interval=0)
+    service = runtime.toolchains
+    ready = asyncio.Event()
+    updates = []
+
+    async def slow():
+        """Return the first version only after the second probe runs."""
+        await ready.wait()
+        return "1"
+
+    async def fast():
+        """Unblock the first probe before returning the second version."""
+        ready.set()
+        return "2"
+
+    async def collect(value, total, message):
+        """Record the order in which the caller sees completed probes."""
+        updates.append((value, total, message))
+
+    tools = (
+        ToolSpec("first", ToolKind.OTHER, Path(sys.executable), {"version": slow}),
+        ToolSpec("second", ToolKind.OTHER, Path(sys.executable), {"version": fast}),
+    )
+    service.toolsets = (Toolset("system", "System", tools, None, True),)
+    service.initialized = True
+    async with Client(runtime.mcp) as client, asyncio.timeout(5):
+        result = await client.call_tool(
+            "toolset_get",
+            {"toolset_id": "system"},
+            progress_callback=collect,
+        )
+        assert not result.is_error
+        assert [item["version"] for item in result.structured_content["tools"]] == ["1", "2"]
+        assert updates == [
+            (0, 2, "Reading tool versions"),
+            (1, 2, "Read second"),
+            (2, 2, "Read first"),
+        ]
+        ready.clear()
+        response = await client.read_resource("forgemcp://toolsets/system")
+        text = response.contents[0].text
+        assert text.index("| first |") < text.index("| second |")
+
+
+@pytest.mark.anyio
+async def test_version_limit_spans_requests_and_releases_on_cancellation(cpp_acceptance_project):
+    """Cancel a full batch of active probes and let a waiting resource use the same slots."""
+    runtime = create_runtime(cpp_acceptance_project)
+    service = runtime.toolchains
+    full = asyncio.Event()
+    release = asyncio.Event()
+    active = peak = 0
+
+    async def version():
+        """Count simultaneous probes until the batch is released or cancelled."""
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        if active == service.MAX_VERSION_PROBES:
+            full.set()
+        try:
+            await release.wait()
+            return "1"
+        finally:
+            active -= 1
+
+    tools = tuple(
+        ToolSpec(f"tool{i}", ToolKind.OTHER, Path(sys.executable), {"version": version})
+        for i in range(service.MAX_VERSION_PROBES + 1)
+    )
+    service.toolsets = (Toolset("system", "System", tools, None, True),)
+    service.initialized = True
+    async with Client(runtime.mcp) as client, asyncio.timeout(5), asyncio.TaskGroup() as group:
+        call = group.create_task(client.call_tool("toolset_get", {"toolset_id": "system"}))
+        await full.wait()
+        full.clear()
+        resource = group.create_task(client.read_resource("forgemcp://toolsets/system"))
+        await asyncio.sleep(0)
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        await full.wait()
+        release.set()
+        assert "| tool0 |" in (await resource).contents[0].text
+    assert peak == service.MAX_VERSION_PROBES
+    assert active == 0
 
 
 @pytest.mark.anyio

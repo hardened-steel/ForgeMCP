@@ -4,6 +4,8 @@
 class ProcessError(Exception):
     """Base class for expected process failures."""
 
+    process_id: int | None = None
+
 
 class ProcessStartError(ProcessError):
     """Raised when an external process cannot be started."""

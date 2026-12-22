@@ -7,6 +7,8 @@ from typing import Protocol, TypedDict
 
 from pydantic import BaseModel, Field
 
+from forgemcp.resources.errors import LaunchDeferred
+from forgemcp.resources.service import Permit
 from forgemcp.process.errors import ProcessError
 from forgemcp.process.models import ProcessTimeout
 from forgemcp.process.service import ProcessService
@@ -64,6 +66,7 @@ class Configure(Protocol):
         generator: str | None = None,
         definitions: Mapping[str, str] | None = None,
         timeout: ProcessTimeout = ProcessTimeout(total=600),
+        permit: Permit | None = None,
         on_progress: Progress | None = None,
     ) -> ConfigureResult:
         """Configure using explicit settings and return progress flags and a process reference."""
@@ -83,6 +86,7 @@ class Build(Protocol):
         targets: Sequence[str] | None = None,
         parallel: int | None = None,
         timeout: ProcessTimeout = ProcessTimeout(total=600),
+        permit: Permit | None = None,
         on_progress: Progress | None = None,
     ) -> BuildResult:
         """Build with the supplied selection and return step counts and a process reference."""
@@ -170,6 +174,7 @@ def create_spec(
         arguments: Sequence[str],
         timeout: ProcessTimeout,
         on_line: Progress,
+        permit: Permit | None = None,
     ) -> tuple[int, int]:
         """Run CMake, dispatch complete stream lines, and retain the process ID on failure."""
         buffers = {"stdout": "", "stderr": ""}
@@ -182,6 +187,7 @@ def create_spec(
                 env=environment,
                 inherit_environment=inherit_environment,
                 timeout=timeout,
+                **({"permit": permit} if permit else {}),
             ) as session:
                 await session.close_stdin()
                 async for chunk in session.output():
@@ -194,10 +200,12 @@ def create_spec(
                     if line.strip():
                         await on_line(line)
                 return await session.wait(), session.process_id
+        except LaunchDeferred:
+            raise
         except ProcessError as error:
             raise ToolCommandError(
                 str(error),
-                process_id=session.process_id if session is not None else None,
+                process_id=session.process_id if session is not None else error.process_id,
             ) from error
 
     async def presets(source: Path) -> PresetsResult:
@@ -238,6 +246,7 @@ def create_spec(
         generator: str | None = None,
         definitions: Mapping[str, str] | None = None,
         timeout: ProcessTimeout = ProcessTimeout(total=600),
+        permit: Permit | None = None,
         on_progress: Progress | None = None,
     ) -> ConfigureResult:
         """Construct configure arguments and capture configuration and generation completion
@@ -268,6 +277,7 @@ def create_spec(
             arguments,
             timeout,
             parse,
+            permit,
         )
         return result
 
@@ -280,6 +290,7 @@ def create_spec(
         targets: Sequence[str] | None = None,
         parallel: int | None = None,
         timeout: ProcessTimeout = ProcessTimeout(total=600),
+        permit: Permit | None = None,
         on_progress: Progress | None = None,
     ) -> BuildResult:
         """Construct build arguments and capture supported native runner step counts."""
@@ -294,6 +305,8 @@ def create_spec(
             arguments.extend(("--config", configuration))
         if targets is not None:
             arguments.extend(("--target", *targets))
+        if permit and permit.plan.strategy != "unchanged":
+            parallel = permit.plan.initial_workers if permit.plan.strategy == "fixed" else None
         if parallel is not None:
             arguments.extend(("--parallel", str(parallel)))
         result = BuildResult()
@@ -316,6 +329,7 @@ def create_spec(
             arguments,
             timeout,
             parse,
+            permit,
         )
         return result
 

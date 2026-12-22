@@ -157,13 +157,21 @@ class GitService:
         workspace.protect_path(WorkspacePath("project/.git"))
 
     @asynccontextmanager
-    async def request(self, ctx: Context) -> AsyncGenerator[None]:
-        """Serialize repository requests with Workspace and retain per-call process provenance."""
+    async def request(
+        self,
+        ctx: Context,
+        *,
+        read_only: bool = False,
+    ) -> AsyncGenerator[None]:
+        """Keep repository checks and all commands under one Workspace access mode."""
         report = progress(ctx, interval=self.workspace.progress_interval)
         await report(0, message="Opening Git repository")
         active: Invocation | None = None
         try:
-            async with self.workspace.serialized_operation():
+            access = (
+                self.workspace.read_operation if read_only else self.workspace.serialized_operation
+            )
+            async with access():
                 selected = [
                     item
                     for item in self.toolchains.list_toolsets()
@@ -683,7 +691,7 @@ class GitService:
         @apps.tool(resource_uri=self.WIDGET.uri, icons=[icon], annotations=read_only)
         async def git_status(ctx: Context) -> Annotated[CallToolResult, GitStatus]:
             """Inspect branch, index/worktree changes, and unfinished Git operations."""
-            async with self.request(ctx):
+            async with self.request(ctx, read_only=True):
                 result = await self.status()
                 return tool_result(result, render(result))
 
@@ -698,7 +706,7 @@ class GitService:
             context: Annotated[int, Field(ge=0, le=100)] = 3,
         ) -> Annotated[CallToolResult, GitDiff]:
             """Compare index/worktree or revisions with native patches and typed file metadata."""
-            async with self.request(ctx):
+            async with self.request(ctx, read_only=True):
                 result = await self.diff(mode, base, target, paths, context)
                 return tool_result(result, render(result))
 
@@ -711,7 +719,7 @@ class GitService:
             path: WorkspacePath | None = None,
         ) -> Annotated[CallToolResult, GitHistory]:
             """Read a bounded commit page; reuse its resolved revision for later pages."""
-            async with self.request(ctx):
+            async with self.request(ctx, read_only=True):
                 result = await self.history(revision, limit, skip, path)
                 return tool_result(result, render(result))
 
@@ -721,7 +729,7 @@ class GitService:
             revision: str = "HEAD",
         ) -> Annotated[CallToolResult, GitCommitDetails]:
             """Read a commit and its first-parent patch, including root commits."""
-            async with self.request(ctx):
+            async with self.request(ctx, read_only=True):
                 history = await self.history(revision, 1, 0, None)
                 if not history.commits:
                     raise GitError(
@@ -777,7 +785,7 @@ class GitService:
             end_line: Annotated[int | None, Field(ge=1)] = None,
         ) -> Annotated[CallToolResult, GitBlame]:
             """Attribute a committed UTF-8 file or inclusive line range to its commits."""
-            async with self.request(ctx):
+            async with self.request(ctx, read_only=True):
                 selected = self.paths([path], "path")[0]
                 if end_line is not None and end_line < start_line:
                     raise GitError(
@@ -807,21 +815,21 @@ class GitService:
         @apps.tool(resource_uri=self.WIDGET.uri, icons=[icon], annotations=read_only)
         async def git_branches(ctx: Context) -> Annotated[CallToolResult, GitRefs]:
             """List local and remote-tracking branches with upstream and current-branch metadata."""
-            async with self.request(ctx):
+            async with self.request(ctx, read_only=True):
                 result = await self.refs()
                 return tool_result(result, render(result))
 
         @apps.tool(resource_uri=self.WIDGET.uri, icons=[icon], annotations=read_only)
         async def git_tags(ctx: Context) -> Annotated[CallToolResult, GitRefs]:
             """List lightweight and annotated tag references without changing them."""
-            async with self.request(ctx):
+            async with self.request(ctx, read_only=True):
                 result = await self.refs(tags=True)
                 return tool_result(result, render(result))
 
         @apps.tool(resource_uri=self.WIDGET.uri, icons=[icon], annotations=read_only)
         async def git_remotes(ctx: Context) -> Annotated[CallToolResult, GitRemotes]:
             """List configured remotes with credential-redacted fetch/push URLs."""
-            async with self.request(ctx):
+            async with self.request(ctx, read_only=True):
                 names = await self.command(["remote"])
                 remotes = []
                 for name in parsers.utf8(names.stdout).splitlines():
@@ -972,7 +980,7 @@ class GitService:
             include_untracked: bool = False,
         ) -> Annotated[CallToolResult, GitStashResult]:
             """List, save, apply, pop, or drop stashes without automatically hiding other edits."""
-            async with self.request(ctx):
+            async with self.request(ctx, read_only=action == "list"):
                 if action == "list":
                     output = await self.command(
                         ["stash", "list", "-z", "--format=%gd%x00%H%x00%gs"],
@@ -1196,7 +1204,7 @@ class GitService:
             paths: list[WorkspacePath] | None = None,
         ) -> Annotated[CallToolResult, GitConflicts]:
             """Read base/ours/theirs index stages without resolving conflicts."""
-            async with self.request(ctx):
+            async with self.request(ctx, read_only=True):
                 command = await self.command(
                     [
                         "ls-files",

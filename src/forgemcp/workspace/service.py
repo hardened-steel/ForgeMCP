@@ -11,9 +11,8 @@ import logging
 import os
 import stat
 import tempfile
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
-from functools import wraps
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Annotated, Generator, Generic, Literal, TypeVar
@@ -466,17 +465,41 @@ class WorkspaceService:
             tuple[ResultProvider, frozenset[str] | None],
         ] = {}
         self.result_resources: dict[str, dict[str, tuple[str, str]]] = {}
+        self.pending_resources: dict[str, dict[str, tuple[str, str]]] = {}
         self.operation_lock = asyncio.Lock()
         self.operation_owner: asyncio.Task[object] | None = None
+        self.readers: set[asyncio.Task[object]] = set()
+        self.readers_done = asyncio.Event()
+        self.readers_done.set()
+
+    @asynccontextmanager
+    async def read_operation(self) -> AsyncGenerator[None]:
+        """Admit concurrent readers in arrival order, including same-task resource delegation."""
+        task = asyncio.current_task()
+        if task is self.operation_owner or task in self.readers:
+            yield
+            return
+        async with self.operation_lock:
+            self.readers.add(task)
+            self.readers_done.clear()
+        try:
+            yield
+        finally:
+            self.readers.remove(task)
+            if not self.readers:
+                self.readers_done.set()
 
     @asynccontextmanager
     async def serialized_operation(self) -> AsyncGenerator[None]:
-        """Serialize Workspace entrypoints, allowing same-task resource delegation."""
+        """Block new readers while draining current readers and applying one mutation."""
         task = asyncio.current_task()
         if task is self.operation_owner:
             yield
             return
+        if task in self.readers:
+            raise RuntimeError("Cannot upgrade a Workspace read operation to a mutation.")
         async with self.operation_lock:
+            await self.readers_done.wait()
             self.operation_owner = task
             try:
                 yield
@@ -542,7 +565,9 @@ class WorkspaceService:
             suffix = ".md"
         else:
             raise WorkspaceError("Result resource must be JSON or Markdown.")
-        stored = self.result_resources.setdefault(call_id, {})
+        stored = self.pending_resources.get(call_id)
+        if stored is None:
+            stored = self.result_resources.setdefault(call_id, {})
         if any(f"{provider}{extension}" in stored for extension in (".json", ".md")):
             raise WorkspaceError("Provider already saved a resource for this call.")
         name = provider + suffix
@@ -564,6 +589,9 @@ class WorkspaceService:
             if tools is None or tool_name in tools
         }
 
+        # A provider may save a resource and later fail. Publish only validated
+        # links after all hooks finish, even when a client reads during the call.
+        self.pending_resources[call_id] = {}
         completed: dict[str, object] = {}
 
         async def run(name: str, provider: ResultProvider) -> tuple[object]:
@@ -639,7 +667,7 @@ class WorkspaceService:
                 ),
             )
             raise
-        stored = self.result_resources.get(call.id, {})
+        stored = self.pending_resources.pop(call.id)
         links = {}
         for name, outcome in zip(names, outcomes):
             if isinstance(outcome, BaseException):
@@ -668,8 +696,6 @@ class WorkspaceService:
             self.result_resources[call.id] = {
                 name: value for name, value in stored.items() if name in kept
             }
-        else:
-            self.result_resources.pop(call.id, None)
         return ResultResources(resources=links)
 
     async def error_providers(self, call: ProviderCall) -> None:
@@ -689,7 +715,7 @@ class WorkspaceService:
                 if isinstance(outcome, BaseException):
                     logging.getLogger(__name__).warning("Workspace provider error failed: %s", name)
         finally:
-            self.result_resources.pop(call.id, None)
+            self.pending_resources.pop(call.id, None)
 
     def root_path(self, root: WorkspaceRoot) -> Path:
         """Resolve a managed area name to its configured native root."""
@@ -1023,18 +1049,6 @@ class WorkspaceService:
     def register(self, mcp: MCPServer, apps: Apps, complete: Complete) -> None:
         """Register file tools, mirrors, Markdown resources, and completions."""
 
-        def serialized[**P, R](
-            handler: Callable[P, Awaitable[R]],
-        ) -> Callable[P, Awaitable[R]]:
-            """Wrap a workspace handler in the service's reentrant operation lock."""
-            @wraps(handler)
-            async def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
-                """Execute the original handler while holding the serialized operation context."""
-                async with self.serialized_operation():
-                    return await handler(*args, **kwargs)
-
-            return wrapped
-
         read_only = ToolAnnotations(
             read_only_hint=True,
             destructive_hint=False,
@@ -1051,7 +1065,7 @@ class WorkspaceService:
             icons=[self.ICON.icon],
             annotations=read_only,
         )
-        @serialized
+        @self.read_operation()
         async def workspace_list(
             ctx: Context,
             path: WorkspacePath = WorkspacePath("project/"),
@@ -1154,7 +1168,7 @@ class WorkspaceService:
             icons=[self.ICON.icon],
             annotations=read_only,
         )
-        @serialized
+        @self.read_operation()
         async def workspace_find_files(
             ctx: Context,
             pattern: str = "*",
@@ -1233,7 +1247,7 @@ class WorkspaceService:
             icons=[self.FILE_ICON.icon],
             annotations=read_only,
         )
-        @serialized
+        @self.read_operation()
         async def workspace_file_info(
             path: WorkspacePath,
             ctx: Context,
@@ -1270,7 +1284,7 @@ class WorkspaceService:
             icons=[self.FILE_ICON.icon],
             annotations=read_only,
         )
-        @serialized
+        @self.read_operation()
         async def workspace_read_file(
             path: WorkspacePath,
             ctx: Context,
@@ -1356,7 +1370,7 @@ class WorkspaceService:
             icons=[self.SEARCH_ICON.icon],
             annotations=read_only,
         )
-        @serialized
+        @self.read_operation()
         async def workspace_text_search(
             query: str,
             ctx: Context,
@@ -1486,7 +1500,7 @@ class WorkspaceService:
             icons=[self.EDIT_ICON.icon],
             annotations=modifying,
         )
-        @serialized
+        @self.serialized_operation()
         async def workspace_write_file(
             path: WorkspacePath,
             text: str,
@@ -1531,7 +1545,7 @@ class WorkspaceService:
             icons=[self.EDIT_ICON.icon],
             annotations=modifying,
         )
-        @serialized
+        @self.serialized_operation()
         async def workspace_edit_file(
             path: WorkspacePath,
             old_text: str,
@@ -1599,7 +1613,7 @@ class WorkspaceService:
             icons=[self.EDIT_ICON.icon],
             annotations=modifying,
         )
-        @serialized
+        @self.serialized_operation()
         async def workspace_move(
             source: WorkspacePath,
             destination: WorkspacePath,
@@ -1697,7 +1711,7 @@ class WorkspaceService:
             icons=[self.EDIT_ICON.icon],
             annotations=modifying,
         )
-        @serialized
+        @self.serialized_operation()
         async def workspace_delete(
             path: WorkspacePath,
             ctx: Context,
@@ -1740,7 +1754,7 @@ class WorkspaceService:
                 open_world_hint=False,
             ),
         )
-        @serialized
+        @self.serialized_operation()
         async def workspace_mkdir(
             path: WorkspacePath,
             ctx: Context,
@@ -1780,7 +1794,6 @@ class WorkspaceService:
             mime_type="application/json",
             icons=[self.FILE_ICON.icon],
         )
-        @serialized
         async def workspace_result_json(result_id: str, name: str) -> str:
             """Read immutable provider JSON from one tool invocation."""
             try:
@@ -1793,7 +1806,6 @@ class WorkspaceService:
             mime_type="text/markdown",
             icons=[self.FILE_ICON.icon],
         )
-        @serialized
         async def workspace_result_markdown(result_id: str, name: str) -> str:
             """Read a provider's immutable Markdown, independently of syntax token data."""
             try:
@@ -1826,7 +1838,7 @@ class WorkspaceService:
             mime_type="text/plain",
             icons=[self.FILE_ICON.icon],
         )
-        @serialized
+        @self.read_operation()
         async def workspace_file_resource(
             path: list[str] | None = None,
         ) -> str:
@@ -1842,7 +1854,7 @@ class WorkspaceService:
             mime_type="application/octet-stream",
             icons=[self.FILE_ICON.icon],
         )
-        @serialized
+        @self.read_operation()
         async def workspace_raw_resource(
             path: list[str] | None = None,
         ) -> bytes:
@@ -1855,7 +1867,7 @@ class WorkspaceService:
                 raise ResourceError(str(error)) from error
 
         @mcp.resource(self.LIST_URI, mime_type="text/markdown", icons=[self.ICON.icon])
-        @serialized
+        @self.read_operation()
         async def workspace_list_resource(
             ctx: Context,
             path: str = "project/",
@@ -1880,7 +1892,7 @@ class WorkspaceService:
             icons=[self.ICON.icon],
             security=ResourceSecurity(exempt_params={"pattern"}),
         )
-        @serialized
+        @self.read_operation()
         async def workspace_find_files_resource(
             ctx: Context,
             pattern: str = "*",
@@ -1902,7 +1914,7 @@ class WorkspaceService:
             mime_type="text/markdown",
             icons=[self.FILE_ICON.icon],
         )
-        @serialized
+        @self.read_operation()
         async def workspace_file_info_resource(
             ctx: Context,
             path: str = "",
@@ -1924,7 +1936,7 @@ class WorkspaceService:
             icons=[self.SEARCH_ICON.icon],
             security=ResourceSecurity(exempt_params={"query"}),
         )
-        @serialized
+        @self.read_operation()
         async def workspace_search_resource(
             ctx: Context,
             query: str = "",
@@ -1987,6 +1999,15 @@ class WorkspaceService:
             )
             if not isinstance(ref, ResourceTemplateReference) or ref.uri not in uris:
                 return None
+            return await file_completion(ref, argument, context)
+
+        @self.read_operation()
+        async def file_completion(
+            ref: ResourceTemplateReference,
+            argument: CompletionArgument,
+            context: CompletionContext | None,
+        ) -> Completion:
+            """Complete file-backed templates against a stable managed workspace."""
             values: list[str] = []
             if argument.name in ("regex", "case_sensitive", "include_hidden"):
                 values = ["false", "true"]
@@ -2051,4 +2072,4 @@ class WorkspaceService:
                 has_more=len(matches) > 100,
             )
 
-        complete.add_completion(serialized(workspace_completion))
+        complete.add_completion(workspace_completion)

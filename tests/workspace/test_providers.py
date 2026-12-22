@@ -8,6 +8,7 @@ from mcp import Client
 from mcp.server import MCPServer
 from mcp.server.apps import Apps
 from mcp.shared.exceptions import MCPError
+from mcp.types import ResourceTemplateReference
 from pydantic import TypeAdapter
 
 from forgemcp.completion import Complete
@@ -22,8 +23,8 @@ def anyio_backend():
     return "asyncio"
 
 
-@pytest.fixture
-def setup(cpp_acceptance_project):
+@pytest.fixture(name="setup")
+def workspace_setup(cpp_acceptance_project):
     """Mount an isolated workspace service and its immutable result resources for provider tests."""
     workspace = WorkspaceService(cpp_acceptance_project)
     apps = Apps()
@@ -266,6 +267,8 @@ async def test_opt_out_and_provider_failures_preserve_successful_operation(setup
     """Verify opting out and failing provider hooks do not change a successful file operation."""
     workspace, mcp = setup
     after_calls = []
+    saved = asyncio.Event()
+    resume = asyncio.Event()
 
     class OptOut(ResultProvider):
         """A provider whose inherited before hook opts out of the invocation."""
@@ -292,20 +295,34 @@ async def test_opt_out_and_provider_failures_preserve_successful_operation(setup
             """Record context, save a resource, and raise a private after-hook failure."""
             after_calls.append(context)
             workspace.save_result_resource(call_id, "after", "application/json", "{}")
+            saved.set()
+            await resume.wait()
             raise RuntimeError("private after failure")
 
     workspace.register_provider("optout", OptOut())
     workspace.register_provider("before", BrokenBefore())
     workspace.register_provider("after", BrokenAfter())
-    async with Client(mcp) as client:
-        response = await client.call_tool(
-            "workspace_write_file",
-            {"path": "project/ok.txt", "text": "ok"},
+    async with Client(mcp) as client, asyncio.timeout(5), asyncio.TaskGroup() as group:
+        write = group.create_task(
+            client.call_tool(
+                "workspace_write_file",
+                {"path": "project/ok.txt", "text": "ok"},
+            ),
         )
+        await saved.wait()
+        catalog = await client.complete(
+            ResourceTemplateReference(uri=workspace.RESULT_JSON_URI),
+            {"name": "result_id", "value": ""},
+        )
+        assert not catalog.completion.values
+        assert not workspace.result_resources
+        resume.set()
+        response = await write
     assert not response.is_error
     assert response.structured_content["resources"] == {}
     assert workspace.resolve_path("ok.txt").read_text() == "ok"
     assert not workspace.result_resources
+    assert not workspace.pending_resources
     assert after_calls == [False]
 
 
@@ -411,3 +428,93 @@ async def test_lock_serializes_tasks_and_allows_nested_delegation(setup):
         assert not entered.is_set()
     await asyncio.wait_for(task, timeout=5)
     assert entered.is_set() and workspace.operation_owner is None
+
+
+@pytest.mark.anyio
+async def test_readers_share_access_until_a_writer_queues(setup):
+    """Keep delegated reads reentrant and prevent a later reader overtaking a writer."""
+    workspace, mcp = setup
+    async with Client(mcp) as client, asyncio.timeout(5), asyncio.TaskGroup() as group:
+        async with workspace.read_operation():
+            calls = [
+                client.call_tool("workspace_list", {}),
+                client.call_tool("workspace_file_info", {"path": "README.md"}),
+                client.call_tool("workspace_read_file", {"path": "README.md"}),
+                client.call_tool("workspace_find_files", {"pattern": "*.hpp"}),
+                client.call_tool("workspace_text_search", {"query": "fixture"}),
+            ]
+            results = await asyncio.gather(*calls)
+            assert all(not result.is_error for result in results)
+            writer = group.create_task(
+                client.call_tool("workspace_write_file", {"path": "README.md", "text": "new"}),
+            )
+            while not workspace.operation_lock.locked():
+                await asyncio.sleep(0)
+            later = group.create_task(
+                client.call_tool("workspace_read_file", {"path": "README.md"}),
+            )
+            async with workspace.read_operation():
+                assert not writer.done()
+            with pytest.raises(RuntimeError, match="upgrade"):
+                async with workspace.serialized_operation():
+                    pytest.fail("A reader cannot upgrade its own access")
+        assert not (await writer).is_error
+        assert (await later).structured_content["text"] == "new"
+    assert not workspace.readers
+
+
+@pytest.mark.anyio
+async def test_cancelled_writer_reopens_admission_and_cancelled_reader_drains(setup):
+    """Release both sides of the reader/writer handoff on cancellation."""
+    workspace, mcp = setup
+    admitted = asyncio.Event()
+
+    async def hold_read():
+        """Stay inside a shared operation until the test cancels this reader."""
+        async with workspace.read_operation():
+            admitted.set()
+            await asyncio.Event().wait()
+
+    async with Client(mcp) as client, asyncio.timeout(5), asyncio.TaskGroup() as group:
+        reader = group.create_task(hold_read())
+        await admitted.wait()
+        writer = group.create_task(client.call_tool("workspace_mkdir", {"path": "cancelled"}))
+        while not workspace.operation_lock.locked():
+            await asyncio.sleep(0)
+        writer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await writer
+        assert not (workspace.root / "cancelled").exists()
+        assert not (await client.call_tool("workspace_list", {})).is_error
+        reader.cancel()
+        async with workspace.serialized_operation():
+            assert not workspace.readers
+
+
+@pytest.mark.anyio
+async def test_snapshots_and_completions_bypass_active_mutation(setup):
+    """Read immutable JSON, Markdown and their completion catalogs during a write."""
+    workspace, mcp = setup
+    workspace.register_provider("saved", ResultProvider())
+    async with Client(mcp) as client, asyncio.timeout(5):
+        for uri, mime, text, identifier in (
+            (workspace.RESULT_JSON_URI, "application/json", "{}", "a" * 32),
+            (workspace.RESULT_MARKDOWN_URI, "text/markdown", "# Saved", "b" * 32),
+        ):
+            link = workspace.save_result_resource(identifier, "saved", mime, text)
+            async with workspace.serialized_operation():
+                resource, ids, names = await asyncio.gather(
+                    client.read_resource(link),
+                    client.complete(
+                        ResourceTemplateReference(uri=uri),
+                        {"name": "result_id", "value": identifier[0]},
+                    ),
+                    client.complete(
+                        ResourceTemplateReference(uri=uri),
+                        {"name": "name", "value": "s"},
+                        context_arguments={"result_id": identifier},
+                    ),
+                )
+                assert resource.contents[0].text == text
+                assert ids.completion.values == [identifier]
+                assert names.completion.values == ["saved"]

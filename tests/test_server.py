@@ -136,7 +136,13 @@ def test_cli_logging(cpp_acceptance_project, monkeypatch, capsys, caplog, admin)
     package = logging.getLogger("forgemcp")
     original = list(package.handlers)
     message = "Startup CMake configuration finished: 2 executions, 0 failures."
-    arguments = ["forgemcp", "--workspace", str(cpp_acceptance_project)]
+    arguments = [
+        "forgemcp",
+        "--workspace",
+        str(cpp_acceptance_project),
+        "--resource-mode",
+        "observe",
+    ]
     if not admin:
         arguments.append("--no-admin")
 
@@ -145,7 +151,9 @@ def test_cli_logging(cpp_acceptance_project, monkeypatch, capsys, caplog, admin)
         assert options["admin"] is admin
         logging.getLogger("forgemcp.server").info(message)
         logging.getLogger("mcp").warning("Unrelated SDK warning")
-        entries = (await runtime.state_snapshot())["logs"]
+        state = await runtime.state_snapshot()
+        assert state["resources"]["mode"] == "observe"
+        entries = state["logs"]
         if admin:
             assert len(entries) == 1
             assert entries[0]["message"] == message

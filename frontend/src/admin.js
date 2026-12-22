@@ -2,8 +2,11 @@ import { getToolUiResourceUri } from "@modelcontextprotocol/ext-apps/app-bridge"
 import { mountInvocationWidget } from "./admin-widget.js";
 import { createSchemaForm } from "./admin-form.js";
 import { createResourceView } from "./admin-resource.js";
+import { element, fillOnOpen } from "./admin-dom.js";
+import { resourceMonitor } from "./admin-resource-monitor.js";
 import "./shared/widget.css";
 import "./admin.css";
+import "./admin-resource-monitor.css";
 
 /** Build the local admin shell without interpreting server-controlled text as HTML. */
 const root = document.getElementById("admin");
@@ -25,15 +28,6 @@ let refreshTimer = null;
 let events = null;
 let refreshing = false;
 let refreshAgain = false;
-
-/** Create a text-only DOM element with optional children. */
-function element(tag, className, text, children = []) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined && text !== null) node.textContent = String(text);
-  node.append(...children);
-  return node;
-}
 
 /** Create an explicit button action. */
 function button(text, handler, className = "") {
@@ -318,10 +312,13 @@ async function refreshSelected() {
       if (enable) enable.disabled = !snapshot.instance?.connected;
     } else if (!["monitors", "settings"].includes(state.page) || JSON.stringify(previousState) !== JSON.stringify(snapshot.state)) {
       const scroll = body.scrollTop;
-      const expanded = [...body.querySelectorAll("details[open] > summary")].map((summary) => summary.textContent);
-      renderPage();
+      const key = (summary) => summary.dataset.monitorKey ?? summary.textContent;
+      const expanded = new Set([...body.querySelectorAll("details[open] > summary")].map(key));
+      const focused = document.activeElement?.dataset.monitorKey;
+      renderPage(expanded);
       for (const summary of body.querySelectorAll("details > summary")) {
-        if (expanded.includes(summary.textContent)) summary.parentElement.open = true;
+        if (expanded.has(key(summary))) summary.parentElement.open = true;
+        if (focused && summary.dataset.monitorKey === focused) summary.focus({ preventScroll: true });
       }
       body.scrollTop = scroll;
     }
@@ -343,7 +340,7 @@ function history() {
 }
 
 /** Show the chosen page and mount at most one result widget. */
-function renderPage() {
+function renderPage(expanded) {
   clearWidget();
   detailKey = null;
   body.replaceChildren();
@@ -352,7 +349,7 @@ function renderPage() {
     return;
   }
   if (state.page === "history") renderHistory();
-  else if (state.page === "monitors") renderMonitors();
+  else if (state.page === "monitors") renderMonitors(expanded);
   else if (state.page === "logs") renderLogs();
   else if (state.page === "catalog") renderCatalog();
   else renderSettings();
@@ -569,12 +566,13 @@ async function showWidget(container, tool, call) {
 }
 
 /** Project already supplied monitor snapshots; viewing monitors never calls MCP tools. */
-function renderMonitors() {
+function renderMonitors(expanded) {
   const section = element("section", "admin-section", null, [
     element("div", "admin-page-heading", null, [element("h2", "", "Service monitors"),
       element("p", "admin-muted", "Live snapshots from the running server. Updated automatically.")]),
   ]);
   const supplied = state.snapshot.state ?? {};
+  section.append(resourceMonitor(supplied, expanded));
   const stats = element("div", "admin-stats");
   for (const [label, value] of [
     ["Running processes", supplied.processes?.running ?? 0],
@@ -586,14 +584,15 @@ function renderMonitors() {
   if (!Object.keys(supplied).length) section.append(element("p", "admin-muted", "No service state has been published."));
   const cards = element("div", "admin-cards");
   for (const [name, value] of Object.entries(supplied)) {
-    if (name === "settings" || name === "logs") continue;
+    if (name === "settings" || name === "resources" || name === "logs") continue;
     const card = element("section", "admin-card", null, [element("h3", "", name)]);
     card.append(stateFields(value));
     cards.append(card);
   }
   section.append(cards);
   const raw = element("details", "admin-catalog-group");
-  raw.append(element("summary", "", "Complete state JSON"), json(supplied));
+  raw.append(element("summary", "", "Complete state JSON"));
+  fillOnOpen(raw, () => json(supplied), expanded);
   section.append(raw);
   body.append(section);
 }

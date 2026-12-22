@@ -178,6 +178,8 @@ Each instance tab offers:
 - tool schemas, static resources, resource templates, and resource reading;
 - startup settings, process status, discovered toolsets, CMake configurations,
   and retained clangd sessions;
+- memory usage, effective limits and build parallelism under **Monitors** when
+  resource observation or management is enabled;
 - a **Logs** tab with the latest 500 ForgeMCP messages at INFO or higher,
   including startup events. Filter by level, logger or message and use
   **Download JSON** to save matching entries in chronological order;
@@ -320,6 +322,12 @@ each feature module manages its own directories and cleanup. The
 process service permits working directories inside either configured root. This is
 a working-directory check, not an operating-system sandbox.
 
+Within one server, Workspace and Git reads can run together. A queued mutation
+waits for active readers and runs before later readers. Reading a saved result
+resource remains possible during a mutation. C/C++ file reads also wait for
+clangd analysis and confirmed CMake contexts. Other file reads skip analysis.
+These rules do not coordinate external editors or other server instances.
+
 | Tool | Operation |
 | --- | --- |
 | `workspace_list(path="project/", depth=1, include_hidden=false)` | Directory tree; `depth=null` expands the whole tree; a file path is an error |
@@ -432,6 +440,71 @@ kind and containing scope; document symbols form a collapsible document outline.
 Managed excerpts are captured with the tool result; external `root/` locations have
 no source preview because explicit external reads require confirmation.
 
+## Resource management for builds and clangd
+
+Run `forgemcp --workspace . --resource-mode manage` to share a memory and worker
+budget across CMake configure, build, CTest, direct tests and clangd in one
+server. Use `--resource-mode observe` for telemetry with the original commands
+and session lifetimes. The default `off` retains the previous behavior.
+
+Management starts with a 2 GiB physical memory reserve and a separate 2 GiB
+Windows commit reserve. A build budgets 1 GiB plus 1.5 GiB per worker, with
+eight workers shared across all operations. A caller's `parallel` is an upper
+bound. Each CMake command has one 30-second admission deadline by default.
+If memory drops or measurements go stale during launch preparation, ForgeMCP
+releases the reservation and checks the budget again within that deadline.
+Timeouts report the last refusal when available. Once process creation starts,
+ForgeMCP never retries the command automatically. Build and configure still serialize.
+Verified Ninja 1.13+ and GNU Make 4.4+ can return worker slots as load increases.
+Other builds and CTest receive a fixed count. Compiler-internal threads and
+custom commands may consume more resources than the estimated cost.
+
+All confirmed clangd configurations stay selectable. By default manage mode
+starts clangd on demand, keeps at most two sessions and closes idle sessions
+after five minutes or sooner under pressure. A query spanning four configurations
+runs in groups that share one resource deadline. The query's own timeout still
+bounds the entire analysis. If an explicit query cannot start, free memory or wait for a
+build to finish. A Workspace edit can still complete without optional diagnostics.
+
+In the admin panel, select the server and open **Monitors**. The resource
+monitor shows current and peak memory per build profile or clangd configuration,
+with the ForgeMCP process ID and OS PID. Expand a row to check verified limits
+and skipped controls. Windows Job commit, Linux cgroup memory and estimated RSS
+measure different things. A dash means no reading is available.
+
+The build chart tracks issued slots and the jobserver target over elapsed time.
+A lower target can take effect in stages while busy workers return slots.
+Issued slots describe permitted concurrency. Actual running jobs can be fewer.
+If a resize fails, the chart shows the last failure time, requested target,
+reason and OS error code when available. It remains visible after recovery.
+Fixed and unmanaged builds show their scheduling mode instead of a time series.
+**Recent operations** retains the last 32 completed operations in this instance,
+including up to 64 changes per dynamic build. History resets on server restart.
+
+To customize estimates, worker counts, timeouts or native limits, generate the
+complete operator policy from the installed package and edit the JSON file.
+Memory amounts are in bytes and durations are in seconds.
+
+```sh
+python -c "from pathlib import Path; from pydantic import TypeAdapter; from forgemcp.resources.policy import default_policy; p=default_policy('manage'); Path('resources.json').write_bytes(TypeAdapter(type(p)).dump_json(p, indent=2))"
+forgemcp --workspace . --resource-policy resources.json
+```
+
+The file includes its own mode. Use it in place of `--resource-mode`.
+For a hard limit on one build tree, set that work entry's
+`windows` to `{"job_commit_bytes": 10737418240}` and `required_windows` to
+`["job_commit"]`, or set `linux` to `{"memory_max_bytes": 10737418240}` and
+`required_linux` to `["memory_max"]`. Linux enforcement also requires
+`--resource-cgroup /path/to/delegated/subtree` with the appropriate cgroup v2
+controllers already delegated. Otherwise Linux uses host and cgroup telemetry
+plus cooperative worker control. Required controls fail closed.
+
+Hard limits can fail allocations or cause a cgroup OOM kill. The defaults use
+estimates and leave hard memory ceilings unset. Each runtime manages its own
+children. Other applications, independent servers and retained process
+transcripts still consume memory. See [resource management](docs/architecture.md#resource-management)
+for the native mechanisms and fallback behavior.
+
 ## CMake profiles
 
 CMake owns which configurations can supply clangd compilation contexts. After a
@@ -465,7 +538,7 @@ also allowed for outdated configurations: a new successful File API generation
 can restore them even when later compilation fails. A successful build without
 regeneration does not refresh the input baseline. Failed configure/generate cannot
 reactivate old artifacts, and invalidation leaves build trees and databases intact.
-Unchanged contexts and database contents retain their clangd sessions.
+Unchanged contexts and database contents allow session reuse subject to the resource policy.
 
 Checks occur only during Workspace mutations, configure, and build. There are no
 filesystem watchers, polling, or background scans, and no guarantee of detecting
@@ -696,7 +769,9 @@ resulting HEAD, unfinished operation, conflicts, and `process_ids`. Inspect stat
 after interruption before deciding whether to retry. A secondary synchronization
 failure is reported separately from a successfully completed Git operation.
 
-Mutations share Workspace serialization and coordinate with CMake and clangd.
+Git inspection, including `git_stash(action="list")`, shares read access with
+Workspace. All other stash actions and Git mutations take exclusive Workspace
+access and coordinate with CMake and clangd.
 CMake alone determines compilation-context eligibility and notifies clangd through
 its existing subscription. Source notifications combine Git dirty paths and
 committed tree changes; unknown changes use conservative invalidation. No external
@@ -731,6 +806,10 @@ Windows, a separate toolset for every Visual Studio instance reported by the sta
 Installer `vswhere.exe`. Each VS toolset uses its own `VsDevCmd.bat` environment.
 Toolsets can be incomplete or empty. ForgeMCP does not select a current or preferred
 toolset; consumers must supply an explicit ID.
+
+`toolset_get` and the toolset details resource share a limit of four concurrent
+version probes per server. Results retain toolset order regardless of which probe
+finishes first.
 
 Add separate user toolsets with repeated `--toolset NAME TOOL=PATH ...` options:
 
