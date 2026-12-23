@@ -18,7 +18,7 @@ from mcp.types import INVALID_PARAMS, ElicitResult, ResourceTemplateReference
 from mcp.shared.exceptions import MCPError
 from pydantic import ValidationError
 
-from forgemcp.server import ServerRuntime, argument_parser, create_server, main
+from forgemcp.server import ServerRuntime, argument_parser, create_runtime, create_server, main
 from forgemcp.cmake.service import CMakeService
 from forgemcp.clangd.service import ClangdService
 from forgemcp.process.service import ProcessService
@@ -287,6 +287,78 @@ async def test_bundled_skills_are_discoverable_without_skills_extension(
 
 
 @pytest.mark.anyio
+async def test_resource_and_skills_history(cpp_acceptance_project: Path) -> None:
+    """Distinguish discovery, metadata and file access across both Skills protocols."""
+    runtime = create_runtime(cpp_acceptance_project)
+    directory = "skill://forgemcp-explore-cpp"
+    uri = directory + "/SKILL.md"
+    async with Client(
+        runtime.mcp,
+        cache=None,
+        extensions=[SkillsClientExtension()],
+    ) as client:
+        catalog = client.extension(SkillsClientExtension)
+        await client.list_tools()
+        await client.list_resources()
+        await client.list_resource_templates()
+        await client.read_resource("forgemcp://workspace/file-info?path=project/README.md")
+        await catalog.list_skills()
+        skill = (await catalog.get_skill(uri)).skill
+        await catalog.read_directory(directory)
+        await catalog.read_file(skill)
+        await client.read_resource(directory + "/agents/openai.yaml")
+        with pytest.raises(MCPError, match="Unknown skill") as error:
+            await catalog.get_skill("skill://unknown/SKILL.md")
+        assert error.value.code == INVALID_PARAMS
+
+    accesses = runtime.history.list_accesses()
+    assert [(item.kind, item.method, item.uri) for item in accesses] == [
+        ("resource", "resources/list", None),
+        ("resource", "resources/templates/list", None),
+        ("resource", "resources/read", "forgemcp://workspace/file-info"),
+        ("skill", "skills/list", None),
+        ("skill", "skills/get", uri),
+        ("skill", "resources/directory/read", directory),
+        ("skill", "resources/read", uri),
+        ("skill", "resources/read", directory + "/agents/openai.yaml"),
+        ("skill", "skills/get", "skill://unknown/SKILL.md"),
+    ]
+    assert all(item.status == "completed" for item in accesses[:-1])
+    assert all(item.source == "stdio" and item.finished_at >= item.started_at for item in accesses)
+    assert accesses[-1].status == "failed"
+    assert accesses[-1].error_code == INVALID_PARAMS
+    assert not runtime.history.list_calls()
+
+
+@pytest.mark.anyio
+async def test_tool_history_with_and_without_progress_token(cpp_acceptance_project: Path) -> None:
+    """Keep local progress, arguments and SDK results independent of client subscriptions."""
+    runtime = create_runtime(cpp_acceptance_project, progress_interval=0)
+    received = []
+
+    async def collect(value: float, total: float | None, message: str | None) -> None:
+        """Capture exactly the updates sent to the subscribing client."""
+        received.append((value, total, message))
+
+    async with Client(runtime.mcp) as client:
+        plain = await client.call_tool("workspace_list", {"depth": None})
+        subscribed = await client.call_tool("workspace_list", {}, progress_callback=collect)
+        rejected = await client.call_tool("workspace_list", {"depht": 1})
+    calls = runtime.history.list_calls()
+    assert [call.status for call in calls] == ["completed", "completed", "failed"]
+    assert [call.result for call in calls] == [plain, subscribed, rejected]
+    assert calls[0].arguments == {"depth": None}
+    local = calls[0].progress
+    assert len(local) > 2
+    assert [item.value for item in local] == list(range(len(local)))
+    assert [(item.value, item.total, item.message) for item in calls[1].progress] == received
+    assert received and calls[0].id != calls[1].id
+    assert rejected.is_error and "depht" in rejected.content[0].text
+    assert not calls[2].progress
+    assert not runtime.history.list_accesses()
+
+
+@pytest.mark.anyio
 async def test_workspace_tools_have_apps_schemas_icons_and_progress(
     cpp_acceptance_project,
 ):
@@ -388,14 +460,18 @@ async def test_external_read_requires_confirmation_and_never_creates_mirrors(
             content={"allow": True} if action == "accept" else None,
         )
 
-    async with Client(
-        create_server(cpp_acceptance_project),
-        elicitation_callback=confirm,
-    ) as client:
+    runtime = create_runtime(cpp_acceptance_project)
+    async with Client(runtime.mcp, elicitation_callback=confirm) as client:
         managed = await client.call_tool("workspace_read_file", {"path": "project/README.md"})
         assert not managed.is_error and questions == []
         read = await client.call_tool("workspace_read_file", {"path": path})
         assert len(questions) == 1 and str(external) in questions[0]
+        rounds = runtime.history.list_calls()[1:]
+        assert [item.status for item in rounds] == [
+            "input_required",
+            "completed" if action == "accept" else "failed",
+        ]
+        assert rounds[-1].result == read
         if action == "accept":
             assert not read.is_error and read.structured_content["text"] == external.read_bytes().decode()
         else:

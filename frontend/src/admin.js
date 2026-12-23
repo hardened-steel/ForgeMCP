@@ -4,15 +4,12 @@ import { createSchemaForm } from "./admin-form.js";
 import { createResourceView } from "./admin-resource.js";
 import { element, fillOnOpen } from "./admin-dom.js";
 import { resourceMonitor } from "./admin-resource-monitor.js";
-import "./shared/widget.css";
-import "./admin.css";
-import "./admin-resource-monitor.css";
 
 /** Build the local admin shell without interpreting server-controlled text as HTML. */
 const root = document.getElementById("admin");
 const state = {
   instances: [], instanceId: null, snapshot: null, page: "history", callId: null,
-  call: null, resultMode: "widget", filter: "", controls: false, toolName: "",
+  call: null, resultMode: "widget", filter: "", historyKind: "all", controls: false, toolName: "",
   session: null, elicitations: [],
   catalogKind: "tools", catalogFilter: "", catalogSelection: null,
 };
@@ -23,6 +20,7 @@ let refreshGeneration = 0;
 let widgetGeneration = 0;
 let widget = null;
 let widgetAbort = null;
+let widgetLoadFailed = false;
 let detailKey = null;
 let refreshTimer = null;
 let events = null;
@@ -151,6 +149,7 @@ function instancePath(suffix = "", id = state.instanceId) {
 /** Invalidate pending widget requests and tear down its original invocation. */
 function clearWidget() {
   widgetGeneration++;
+  widgetLoadFailed = false;
   widgetAbort?.abort();
   widgetAbort = null;
   const previous = widget;
@@ -297,8 +296,6 @@ async function refreshSelected() {
     renderElicitations();
     if (state.page === "history" && body.querySelector(".admin-history")) {
       renderHistoryList();
-      const latest = history().find((call) => call.id === state.callId);
-      if (latest) { state.call = latest; renderCall(); }
     } else if (state.page === "logs" && body.querySelector(".admin-logs")) {
       if (JSON.stringify(previousState?.logs) !== JSON.stringify(snapshot.state?.logs)) renderLogEntries();
     } else if (state.page === "catalog" && body.querySelector(".admin-catalog")) {
@@ -334,11 +331,6 @@ function scheduleRefresh() {
   refreshTimer = setTimeout(() => { refreshTimer = null; void refreshAll(); }, 150);
 }
 
-/** Read the complete returned history in reverse chronological display order. */
-function history() {
-  return collection(state.snapshot?.history, "calls");
-}
-
 /** Show the chosen page and mount at most one result widget. */
 function renderPage(expanded) {
   clearWidget();
@@ -355,69 +347,86 @@ function renderPage(expanded) {
   else renderSettings();
 }
 
-/** Build a command list with local search and an independent invocation detail pane. */
+/** Keep activity filtering local so inspecting a resource never reads it again. */
 function renderHistory() {
   const layout = element("section", "admin-history");
   const sidebar = element("div", "admin-history-sidebar");
+  const kinds = element("div", "admin-catalog-kinds");
+  kinds.setAttribute("role", "group");
+  kinds.setAttribute("aria-label", "Activity type");
+  for (const [kind, label] of [["all", "All"], ["tool", "Tools"], ["resource", "Resources"], ["skill", "Skills"]]) {
+    const tab = button(label, () => {
+      state.historyKind = kind;
+      for (const item of kinds.children) item.setAttribute("aria-pressed", String(item === tab));
+      renderHistoryList();
+    });
+    tab.setAttribute("aria-pressed", String(state.historyKind === kind));
+    kinds.append(tab);
+  }
   const filter = element("input");
   filter.type = "search";
-  filter.placeholder = "Filter tool, status or arguments";
-  filter.setAttribute("aria-label", "Filter invocation history");
+  filter.placeholder = "Filter by name, URI or status";
+  filter.setAttribute("aria-label", "Filter activity history");
   filter.value = state.filter;
   filter.addEventListener("input", () => { state.filter = filter.value; renderHistoryList(); });
   const count = element("span", "admin-history-count");
   sidebar.append(element("div", "admin-history-filter", null, [
-    element("h2", "", "Activity"), element("p", "admin-muted", "Tool calls from every connected client."), filter, count,
+    element("h2", "", "Activity"), kinds, filter, count,
   ]), element("div", "admin-history-list"));
   const detail = element("section", "admin-detail");
-  detail.setAttribute("aria-label", "Selected invocation");
+  detail.setAttribute("aria-label", "Selected activity");
   layout.append(sidebar, detail);
   body.append(layout);
-  const calls = history();
-  if (!state.callId || !calls.some((call) => call.id === state.callId)) {
-    state.call = calls.at(-1) ?? null;
-    state.callId = state.call?.id ?? null;
-  }
   renderHistoryList();
-  renderCall();
 }
 
-/** Update command summaries while leaving an existing widget and its scroll state intact. */
+/** Merge both journals by start time and preserve the selected entry across refreshes. */
 function renderHistoryList() {
   const list = body.querySelector(".admin-history-list");
   if (!list) return;
   const scroll = list.scrollTop;
-  const calls = history();
-  const needle = state.filter.toLocaleLowerCase();
-  const matched = calls.filter((call) => !needle
-    || `${call.tool_name} ${call.status} ${call.source} ${call.id} ${JSON.stringify(call.arguments)}`.toLocaleLowerCase().includes(needle));
-  body.querySelector(".admin-history-count").textContent = `${matched.length} / ${calls.length} commands`;
+  const calls = collection(state.snapshot.history, "calls").concat(state.snapshot.resource_history ?? []);
+  const needle = state.filter.trim().toLocaleLowerCase();
+  const matched = calls.filter((call) => {
+    if (state.historyKind !== "all" && (call.kind ?? "tool") !== state.historyKind) return false;
+    if (!needle) return true;
+    const fields = [call.tool_name, call.method, call.uri, call.status, call.source, call.id, JSON.stringify(call.arguments)];
+    return fields.join(" ").toLocaleLowerCase().includes(needle);
+  }).sort((a, b) => b.started_at.localeCompare(a.started_at));
+  state.call = matched.find((call) => call.id === state.callId) ?? matched[0] ?? null;
+  state.callId = state.call?.id ?? null;
+  body.querySelector(".admin-history-count").textContent = `${matched.length} / ${calls.length} requests`;
   list.replaceChildren();
-  if (!matched.length) list.append(element("p", "admin-empty", calls.length ? "No matching commands." : "No commands have been received."));
-  for (const call of [...matched].reverse()) {
-    const row = button("", () => { void selectCall(call.id); }, "admin-call");
+  if (!matched.length) list.append(element("p", "admin-empty", calls.length ? "No matching requests." : "No requests yet."));
+  for (const call of matched) {
+    const row = button("", () => { void selectCall(call); }, "admin-call");
     row.setAttribute("aria-selected", String(call.id === state.callId));
     const outcome = element("span", "admin-state", call.status);
     outcome.dataset.state = call.status;
     const time = element("span", "admin-call-time", timestamp(call.started_at ?? call.queued_at ?? call.created_at));
     time.title = call.started_at ?? call.queued_at ?? call.created_at ?? "";
     const args = Object.entries(call.arguments ?? {}).map(([key, value]) => `${key}: ${typeof value === "string" ? value : JSON.stringify(value)}`).join(" · ");
-    const preview = element("span", "admin-call-preview", args || "No arguments");
-    preview.title = args;
-    row.append(element("span", "admin-call-name", call.tool_name), preview, time, outcome,
+    const target = call.uri ?? (call.method?.endsWith("/list") ? "Catalog" : "URI omitted");
+    const description = call.method ? target : args || "No arguments";
+    const preview = element("span", "admin-call-preview", description);
+    preview.title = description;
+    row.append(element("span", "admin-call-name", call.tool_name ?? call.method), preview, time, outcome,
       element("span", "admin-call-source", call.source === "admin" ? "Admin panel" : "MCP client"));
+    if (call.method) row.append(element("span", "admin-call-kind", call.kind === "skill" ? "Skill" : "Resource"));
     list.append(row);
   }
   list.scrollTop = scroll;
+  renderCall();
 }
 
-/** Resolve a selected invocation through its instance-scoped endpoint. */
-async function selectCall(id) {
+/** Only tools have an instance-scoped call endpoint. */
+async function selectCall(entry) {
+  const { id } = entry;
+  // Retry a failed preview on reselection, never during a snapshot refresh.
+  if (id === state.callId && widgetLoadFailed) detailKey = null;
   state.callId = id;
-  state.call = history().find((item) => item.id === id) ?? null;
-  detailKey = null;
   renderHistoryList();
-  renderCall();
+  if (entry.method) return;
   const instance = state.instanceId;
   const selection = selectionGeneration;
   try {
@@ -445,8 +454,9 @@ function renderCall() {
   if (!panel) return;
   const call = state.call;
   if (!call) {
+    detailKey = null;
     clearWidget();
-    panel.replaceChildren(element("p", "admin-empty", "Select a command to inspect its input and result."));
+    panel.replaceChildren(element("p", "admin-empty", "Select a request to inspect its details."));
     return;
   }
   const key = `${state.instanceId}/${call.id}/${call.status}/${call.finished_at ?? ""}/${Boolean(call.result)}/${state.resultMode}`;
@@ -460,7 +470,19 @@ function renderCall() {
   panel.replaceChildren();
   const outcome = element("span", "admin-state", call.status);
   outcome.dataset.state = call.status;
-  const title = element("div", "admin-detail-heading", null, [element("h2", "", call.tool_name), outcome]);
+  const title = element("div", "admin-detail-heading", null, [element("h2", "", call.tool_name ?? call.method), outcome]);
+  if (call.method) {
+    const fields = [
+      ["Type", call.kind === "skill" ? "Skill" : "MCP resource"],
+      ["Source", call.source], ["Activity ID", call.id],
+      ["Started", timestamp(call.started_at)], ["Finished", timestamp(call.finished_at)],
+    ];
+    if (call.uri) fields.unshift(["URI", call.uri]);
+    if (call.error_code != null) fields.push(["MCP error code", call.error_code]);
+    panel.append(title, metadata(fields), element("p", "admin-muted",
+      "Activity omits URI queries and resource contents. Viewing this entry makes no MCP request."));
+    return;
+  }
   if (call.source === "admin" && call.status === "running") {
     const cancel = button("Cancel command", async () => {
       const instance = state.instanceId;
@@ -559,6 +581,7 @@ async function showWidget(container, tool, call) {
     widget = mounted;
   } catch (error) {
     if (generation !== widgetGeneration || abort.signal.aborted) return;
+    widgetLoadFailed = true;
     waiting.remove();
     container.append(element("p", "admin-error", `Widget unavailable: ${error.message}`));
     renderTextResult(container, call);
@@ -916,6 +939,8 @@ function commandForm(tool) {
         if (form.isConnected) {
           state.page = "history";
           state.callId = null;
+          state.historyKind = "tool";
+          state.filter = "";
           renderPageTabs();
         }
         await refreshSelected();

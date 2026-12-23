@@ -29,7 +29,7 @@ src/forgemcp/
   completion.py                 # one server-wide completion dispatcher
   diagnostics.py                # bounded error values, catalog hints, SDK validation text
   admin/
-    history.py                  # SDK middleware and in-memory tool-call records
+    history.py                  # SDK middleware, tool calls and resource access
     instance.py                 # one SDK client and reconnecting instance IPC bridge
     service.py                  # shared loopback HTTP panel and instance routing
     errors.py                   # expected administration request failures
@@ -79,8 +79,9 @@ interfaces and factories for hypothetical parsers or kit providers.
    directories as allowed working roots, then feature services with explicit dependencies.
 3. Create one `Apps` instance.
 4. Create one `Complete` completion collector.
-5. Construct `ForgeMCPServer(extensions=[apps, skills], middleware=[history])`, composing its
-   instructions from the base text and every service class docstring.
+5. Construct `ForgeMCPServer` with `extensions=[apps, skills]` and
+   `middleware=[history, history.observe_skills]`. Compose its instructions
+   from the base text and every service class docstring.
 6. Call each service's single `register(mcp, apps, complete)` method.
 7. Mount the validated Apps tools and resources through their public bindings and
    register the one server-wide completion handler.
@@ -125,8 +126,8 @@ Hosts handle discovery and activation. The base instructions also describe
 the standard resource path for clients without a Skills catalog. Agents can
 choose among the `skill://<name>/SKILL.md` descriptions from `resources/list`
 and use `resources/read` with the selected URI. The instructions omit skill
-names and bodies. The server does not enforce this choice. Skill and resource
-requests are separate from `tools/call` and do not appear in the admin tool history.
+names and bodies. The server does not enforce this choice. The admin Activity
+view distinguishes Skills discovery and file access from tool calls.
 
 A service may depend on another service, but receives it in `__init__`. It never
 creates that dependency itself. This keeps tests local and makes application state
@@ -1304,14 +1305,28 @@ does not construct a transport request Context. Apps support is advertised by th
 in-process client. Concurrent commands reach the same feature service instances;
 their existing locks determine execution order.
 
-`MemoryHistory` is SDK middleware for `tools/call`. Each request receives its own
+`MemoryHistory` subclasses the SDK's `MethodMiddleware`. Its `on_call_tool` hook
+receives typed arguments and results for `tools/call`. Each request receives its own
 UUID, independently of the JSON-RPC or Hub transport request ID. Records retain
 tool name, arguments, source (`stdio` or `admin`), start/finish timestamps, status,
 error, reported progress, and the SDK result. Input-required rounds are observable
 SDK requests; the middleware does not hold a global execution slot while a client
-asks for confirmation. The common progress helper attaches the notifications it
-reports to the currently active history record through a ContextVar. The admin
+asks for confirmation. The common progress helper reports throttled updates to
+the current call's `progress_collector` ContextVar before SDK notification delivery.
+Local history therefore works even without a client progress token. The admin
 client's direct SDK dispatch carries the source context in the requesting task.
+
+Typed hooks observe `resources/list`, `resources/templates/list` and
+`resources/read`. The separate `observe_skills` middleware covers the extension
+methods `skills/list`, `skills/get` and `resources/directory/read` that lack
+typed hooks. Reads under `skill://` appear once in the Skills category.
+The instance keeps the latest 500 accesses in admission order, independently of
+tool retention. Each entry contains an ID, category, method, source, timestamps,
+status and optional MCP error code. For ForgeMCP, UI and Skill URIs it retains
+up to 1024 characters of the target without credentials, query or fragment.
+It stores no response body or error payload. A task-local flag excludes the
+snapshot's two catalog queries from history and its change notifications.
+Explicit admin and widget reads remain visible.
 
 Results stay as SDK data in memory; the bridge serializes standard Pydantic models
 with `model_dump(mode="json", by_alias=True, exclude_none=True)` only at the IPC
@@ -1365,8 +1380,8 @@ the authenticated browser session, `/api/events` streams invalidations, and
 
 | HTTP route below `/api/instances/{instance_id}` | Behavior |
 | --- | --- |
-| `GET /snapshot` | Instance identity, tools, static resources, resource templates, history, and service state |
-| `GET /history` | Retained tool-call records |
+| `GET /snapshot` | Instance identity, tools, static resources, resource templates, tool `history`, `resource_history` and service state |
+| `GET /history` | Retained tool `calls` and resource and Skills metadata in `resource_history` |
 | `GET /calls/{call_id}` | One original invocation and result |
 | `POST /calls/{call_id}/cancel` | Request cancellation of the admin client's own running call; returns `{"cancelled":true}` when accepted |
 | `GET /state` | Read-only startup settings and retained service monitor data |
@@ -1401,7 +1416,10 @@ execute a tool. Command controls are initially
 hidden and must be explicitly enabled in the panel; this UI choice does not create
 a second authorization or validation policy for the tools.
 
-The selected invocation offers its MCP widget, readable text, and complete raw JSON.
+Activity merges both journals by start time and filters by request category or
+search text. Resource and Skills details come directly from the snapshot.
+Selecting them never calls a tool endpoint or repeats a resource read.
+The selected tool invocation offers its MCP widget, readable text, and complete raw JSON.
 The admin host loads the tool's registered `ui://` HTML and connects it using the
 Apps bridge through the separate-origin sandbox proxy. Resource reads made for a
 widget include the original `call_id`: the instance allows only an exact URI in

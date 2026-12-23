@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timezone
 import json
 import logging
@@ -26,6 +27,7 @@ import pytest
 
 from forgemcp.admin.history import CallProgress, MemoryHistory, ServerLog, ToolCall
 from forgemcp.admin.instance import ElicitationPrompt, InstanceAgent, RpcResponse
+from forgemcp.progress import progress_collector
 
 
 class RecordingConnection:
@@ -53,14 +55,105 @@ def instance_agent():
         """Fail if a serialization test accidentally tries to launch a Hub."""
         raise AssertionError("Serialization must not bootstrap an admin Hub.")
 
+    history = MemoryHistory()
     return InstanceAgent(
-        MCPServer(name="admin-wire-test"),
-        MemoryHistory(),
+        MCPServer(name="admin-wire-test", middleware=[history, history.observe_skills]),
+        history,
         {"id": "wire-test"},
         state_snapshot=None,
         ensure_hub=unexpected_bootstrap,
         ipc_name="unused-wire-test",
     )
+
+
+@pytest.mark.anyio
+async def test_resource_activity_excludes_snapshot_and_payloads(agent: InstanceAgent) -> None:
+    """Keep explicit admin and concurrent client requests visible without a refresh loop."""
+    uri = "skill://example/SKILL.md"
+
+    @agent.mcp.resource(uri)
+    async def skill() -> str:
+        """Return content that must stay out of activity metadata."""
+        return "private skill body"
+
+    connection = RecordingConnection()
+    async with Client(agent.mcp, cache=None) as client:
+        await asyncio.gather(
+            agent.handle_request(connection, client, {"id": 1, "method": "snapshot"}),
+            client.list_resources(),
+        )
+        await agent.handle_request(
+            connection,
+            client,
+            {"id": 2, "method": "resources/read", "params": {"uri": uri}},
+        )
+        await agent.handle_request(connection, client, {"id": 3, "method": "snapshot"})
+        await agent.handle_request(connection, client, {"id": 4, "method": "history/list"})
+        await agent.handle_request(connection, client, {"id": 5, "method": "snapshot"})
+    assert agent.history.version == 4
+    contents = json.loads(connection.payloads[1])["result"]["contents"]
+    assert contents[0]["text"] == "private skill body"
+    snapshot, history, again = [json.loads(data)["result"] for data in connection.payloads[2:]]
+    assert not history["calls"] and not snapshot["history"]
+    assert snapshot["resource_history"] == history["resource_history"] == again["resource_history"]
+    discovery, read = snapshot["resource_history"]
+    assert discovery["method"] == "resources/list" and discovery["source"] == "stdio"
+    assert read["kind"] == "skill" and read["uri"] == uri and read["source"] == "admin"
+    assert read["method"] == "resources/read" and read["status"] == "completed"
+    assert "private skill body" not in json.dumps(history)
+    assert agent.history.get_call(read["id"]) is None
+
+
+@pytest.mark.anyio
+async def test_admin_tool_history_cancellation(agent: InstanceAgent) -> None:
+    """Cancel one live admin tool via its bridge ID and finalize its progress context."""
+    started = asyncio.Event()
+
+    @agent.mcp.tool()
+    async def wait_for_cancel() -> str:
+        """Report one local update and block until the admin command is cancelled."""
+        collector = progress_collector.get()
+        assert collector is not None
+        collector(1, None, "Waiting")
+        started.set()
+        await asyncio.Event().wait()
+        return "finished"
+
+    connection = RecordingConnection()
+    async with Client(agent.mcp, cache=None) as client:
+        task = asyncio.create_task(
+            agent.handle_request(
+                connection,
+                client,
+                {"id": "request", "method": "tools/call", "params": {"name": "wait_for_cancel"}},
+            )
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        call, = agent.history.list_calls()
+        assert call.source == "admin" and call.admin_request_id == "request"
+        assert call.status == "running" and call.progress[0].message == "Waiting"
+        result = await agent.dispatch(client, "calls/cancel", {"id": call.id})
+        assert result["cancelled"]
+        await asyncio.wait_for(task, timeout=5)
+    assert call.status == "cancelled" and call.finished_at >= call.started_at
+    assert call.error == "Tool call was cancelled."
+    assert json.loads(connection.payloads[0])["error"]["code"] == -32800
+
+
+def test_resource_history_window() -> None:
+    """Bound the resource journal independently of tool history and omit credentials."""
+    history = MemoryHistory()
+    for index in range(history.ACCESS_LIMIT):
+        with history.record_access("resources/read", f"forgemcp://test/{index}?token=secret"):
+            pass
+    with pytest.raises(asyncio.CancelledError):
+        with history.record_access("resources/read", "forgemcp://user:secret@test/file"):
+            raise asyncio.CancelledError
+    entries = history.list_accesses()
+    assert len(entries) == history.ACCESS_LIMIT
+    assert entries[0].uri == "forgemcp://test/1"
+    assert entries[-1].uri is None and entries[-1].status == "cancelled"
+    assert entries[-1].finished_at is not None
 
 
 @pytest.mark.anyio

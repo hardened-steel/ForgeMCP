@@ -508,7 +508,7 @@ def create_runtime(
         icons=[WorkspaceService.ICON.icon],
         extensions=[apps, bundled_skills(workspace)],
         lifespan=lifespan,
-        middleware=[history],
+        middleware=[history, history.observe_skills],
     )
 
     for service in services:
